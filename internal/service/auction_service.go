@@ -1,0 +1,436 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"alosaurus-backend-go/internal/config"
+	"alosaurus-backend-go/internal/database"
+	"alosaurus-backend-go/internal/domain"
+	"alosaurus-backend-go/internal/publisher"
+	"alosaurus-backend-go/internal/repository"
+)
+
+// Typed bid/rejection reasons. Handlers map these to HTTP codes.
+var (
+	ErrBidTooLow         = errors.New("bid below required minimum")
+	ErrSessionNotActive  = errors.New("session is not accepting bids")
+	ErrInsufficientFunds = errors.New("insufficient wallet balance")
+	ErrSellerOwnLot      = errors.New("seller cannot bid on their own lot")
+	ErrAccountRestricted = errors.New("bidder account is not Aktif")
+	// ErrSessionFinalised: settle called on a Selesai/Dibatalkan session.
+	ErrSessionFinalised = errors.New("session already finalised")
+)
+
+// BidResult is what a successful place-bid returns.
+type BidResult struct {
+	SesiID         int        `json:"sesi_id"`
+	BidderID       int        `json:"bidder_id"`
+	Amount         int64      `json:"amount"`
+	PreviousWinner int        `json:"previous_winner,omitempty"`
+	ExtendedUntil  *time.Time `json:"extended_until,omitempty"`
+}
+
+// SettlementResult is produced by SettleSession.
+type SettlementResult struct {
+	TransaksiID int64                  `json:"transaksi_id"`
+	SesiID      int                    `json:"sesi_id"`
+	WinnerID    *int                   `json:"winner_id"`
+	Transaksi   domain.TransaksiEscrow `json:"transaksi"`
+	NoWinner    bool                   `json:"no_winner"`
+}
+
+// AuctionService owns the ACID state machine for sesi_lelang:
+// placing bids (with anti-snipe extension and escrow holds) and
+// settling expired sessions into transaksi_escrow.
+type AuctionService struct {
+	db      *database.DB
+	bidders *repository.BidderRepo
+	sess    *repository.SessionRepo
+	escrow  *repository.EscrowRepo
+	pubs    publisher.EventPublisher
+	log     *slog.Logger
+	cfg     config.Config
+}
+
+func NewAuctionService(db *database.DB, b *repository.BidderRepo, s *repository.SessionRepo,
+	e *repository.EscrowRepo, pub publisher.EventPublisher, cfg config.Config, log *slog.Logger) *AuctionService {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &AuctionService{db: db, bidders: b, sess: s, escrow: e,
+		pubs: pub, log: log, cfg: cfg}
+}
+
+// EnsureSchema creates supporting tables (riwayat_bid) if missing.
+func (a *AuctionService) EnsureSchema(ctx context.Context) error {
+	return a.sess.EnsureSchema(ctx)
+}
+
+// TransaksiByID returns one settlement record (operator read endpoint).
+func (a *AuctionService) TransaksiByID(ctx context.Context, id int) (*domain.TransaksiEscrow, error) {
+	return a.escrow.GetTransaksi(ctx, id)
+}
+
+// lastHoldOf returns a bidder's open hold amount for one active
+// session: their newest riwayat_bid row (bids are strictly
+// increasing, so the newest is also the largest). Sessions that are
+// already settled keep their rows, but settlement is the only place
+// that transitions them, so an active session implies open holds.
+func (a *AuctionService) lastHoldOf(ctx context.Context, tx *sql.Tx, sesiID, bidderID int) (int64, error) {
+	var amt int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT nominal_bid FROM riwayat_bid
+		  WHERE id_sesi_lelang = ? AND id_bidder = ?
+			ORDER BY id DESC LIMIT 1`, sesiID, bidderID).Scan(&amt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return amt, nil
+}
+
+// PlaceBid atomically records a bid on a live session.
+//
+// Invariants enforced:
+//   - bid >= harga_saat_ini + kelipatan_bid
+//   - session is Aktif and within [mulai, selesai]
+//   - bidder is not the lot's seller
+//   - bidder account is Aktif
+//   - escrow hold moves atomically: new winner's open hold grows,
+//     outbid winner's open hold is released, free balance guards
+//     against overdraft.
+//
+// Anti-snipe: a bid landing inside the final AntiSnipeSeconds of the
+// session extends waktu_selesai by that window.
+func (a *AuctionService) PlaceBid(ctx context.Context, sesiID, bidderID int, amount int64) (*BidResult, error) {
+	if amount <= 0 {
+		return nil, fmt.Errorf("%w: amount must be positive", ErrBidTooLow)
+	}
+
+	var out BidResult
+	err := a.db.WithTransaction(ctx, func(tx *sql.Tx) error {
+		s, err := a.sess.GetSesiForUpdate(ctx, tx, sesiID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return fmt.Errorf("session %d not found", sesiID)
+		}
+		if err != nil {
+			return err
+		}
+
+		now := time.Now()
+		if s.StatusSesi != "Aktif" {
+			return fmt.Errorf("%w: status %q", ErrSessionNotActive, s.StatusSesi)
+		}
+		if now.Before(s.WaktuMulai) || now.After(s.WaktuSelesai) {
+			return fmt.Errorf("%w: window [%s, %s]", ErrSessionNotActive,
+				s.WaktuMulai.Format(time.RFC3339), s.WaktuSelesai.Format(time.RFC3339))
+		}
+
+		// Minimum bid must be a strict multiple of kelipatan above current.
+		minBid := s.HargaSaatIni + s.KelipatanBid
+		if amount < minBid {
+			return fmt.Errorf("%w: need >= %d, got %d", ErrBidTooLow, minBid, amount)
+		}
+
+		// Seller cannot bid on their own lot.
+		itemID, err := a.sess.ItemOfSesi(ctx, tx, sesiID)
+		if err != nil {
+			return err
+		}
+		sellerID, err := a.sess.SellerOfItem(ctx, tx, itemID)
+		if err != nil {
+			return err
+		}
+		if sellerID == bidderID {
+			return fmt.Errorf("%w: %d", ErrSellerOwnLot, bidderID)
+		}
+
+		// Lock the bidder and check account state.
+		bidder, err := a.bidders.GetForUpdate(ctx, tx, bidderID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return fmt.Errorf("bidder %d not found", bidderID)
+		}
+		if err != nil {
+			return err
+		}
+		if bidder.StatusAkun != "Aktif" {
+			return fmt.Errorf("%w: %s", ErrAccountRestricted, bidder.StatusAkun)
+		}
+
+		// Move the open hold: new winner tops up, outbid winner releases.
+		prevWinner := 0
+		if s.IDPemenangSementara != nil {
+			prevWinner = *s.IDPemenangSementara
+		}
+		if prevWinner != 0 && prevWinner != bidderID {
+			oldHold, err := a.lastHoldOf(ctx, tx, sesiID, prevWinner)
+			if err != nil {
+				return err
+			}
+			if oldHold > 0 {
+				if err := a.bidders.ReleaseHold(ctx, tx, prevWinner, oldHold); err != nil {
+					return err
+				}
+			}
+		}
+		myHold, err := a.lastHoldOf(ctx, tx, sesiID, bidderID)
+		if err != nil {
+			return err
+		}
+		if delta := amount - myHold; delta > 0 {
+			n, err := a.bidders.HoldFunds(ctx, tx, bidderID, delta)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("%w: need %d more, free balance too low",
+					ErrInsufficientFunds, delta)
+			}
+		}
+
+		// Anti-snipe: bid inside the final window pushes the deadline back.
+		var extended *time.Time
+		window := time.Duration(a.cfg.AntiSnipeSeconds) * time.Second
+		if window > 0 && !now.Add(window).Before(s.WaktuSelesai) {
+			newEnd := s.WaktuSelesai.Add(window)
+			extended = &newEnd
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE sesi_lelang SET waktu_selesai = ? WHERE id = ?`,
+				newEnd, s.ID); err != nil {
+				return err
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sesi_lelang
+			    SET harga_saat_ini = ?, id_pemenang_sementara = ?
+			  WHERE id = ?`,
+			amount, bidderID, s.ID); err != nil {
+			return err
+		}
+		if err := a.sess.RecordBid(ctx, tx, sesiID, bidderID, amount, now); err != nil {
+			return err
+		}
+
+		out = BidResult{
+			SesiID:         sesiID,
+			BidderID:       bidderID,
+			Amount:         amount,
+			PreviousWinner: prevWinner,
+			ExtendedUntil:  extended,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Publish after commit so a failed tx never emits an event.
+	ev := publisher.EventEnvelope{
+		Version: 1,
+		Event:   publisher.EventBidPlaced,
+		Source:  "alosaurus-backend-go",
+		Data:    out,
+	}
+	if perr := a.pubs.Publish(ctx, ev); perr != nil {
+		a.log.Error("publish bid event failed (bid already committed)",
+			"sesi", sesiID, "err", perr)
+	}
+	return &out, nil
+}
+
+// SettleSession finalises one session: writes the transaksi_escrow row,
+// closes the winner's open hold into the escrow record, and flips the
+// session status. Safe to call repeatedly; already-settled sessions
+// return the existing record.
+func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*SettlementResult, error) {
+	// Idempotence check outside the lock: cheap read.
+	if existing, err := a.sess.LastTransaksiOfSesi(ctx, sesiID); err == nil {
+		if existing != nil {
+			return &SettlementResult{
+				TransaksiID: int64(existing.ID),
+				SesiID:      sesiID,
+				Transaksi:   *existing,
+				NoWinner:    existing.IDBidder == 0,
+			}, nil
+		}
+	}
+
+	res := &SettlementResult{SesiID: sesiID}
+	err := a.db.WithTransaction(ctx, func(tx *sql.Tx) error {
+		s, err := a.sess.GetSesiForUpdate(ctx, tx, sesiID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return fmt.Errorf("%w: session %d", repository.ErrNotFound, sesiID)
+		}
+		if err != nil {
+			return err
+		}
+		if s.StatusSesi == "Selesai" || s.StatusSesi == "Dibatalkan" {
+			return ErrSessionFinalised
+		}
+
+		now := time.Now()
+		if s.IDPemenangSementara == nil || *s.IDPemenangSementara == 0 {
+			// No winner: cancel, nothing to settle.
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE sesi_lelang SET status_sesi = 'Dibatalkan' WHERE id = ?`, s.ID); err != nil {
+				return err
+			}
+			res.NoWinner = true
+			a.publishAuctionEnded(ctx, s.ID, nil, "dibatalkan-no-winner")
+			return nil
+		}
+
+		winnerID := *s.IDPemenangSementara
+		// Lock the winner's bidder row so the hold close and the
+		// add-on charge are atomic against concurrent bids.
+		if _, err := a.bidders.GetForUpdate(ctx, tx, winnerID); err != nil {
+			return err
+		}
+
+		rule, err := a.loadTaxRuleTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		// Compute the settlement figures (see ComputeFees, tested in
+		// service_test.go; semantics mirror the alosaurus-database
+		// generator).
+		harga := s.HargaSaatIni
+		f := ComputeFees(harga, a.cfg.PlatformFeePct, rule)
+		biayaAplikasi, pajak := f.BiayaAplikasi, f.NominalPajak
+		totalBayar, danaBersih := f.TotalBayar, f.DanaBersih
+
+		// Close the winner's open hold into the escrow ledger.
+		openHold, err := a.lastHoldOf(ctx, tx, sesiID, winnerID)
+		if err != nil {
+			return err
+		}
+		if openHold > 0 {
+			// Move held funds to "settled": reduce saldo_tertahan,
+			// do NOT return to free balance (money is in escrow now).
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE bidder SET saldo_tertahan = saldo_tertahan - ? WHERE id = ?`,
+				openHold, winnerID); err != nil {
+				return err
+			}
+		}
+		// Collect tax + service fee from free balance. If the bidder
+		// cannot pay the add-on, the transaction is created in
+		// "Menunggu Serah Terima Aset" state with a note; money
+		// stays held until the add-on clears.
+		addon := pajak + rule.BiayaLayanan
+		pendingNote := ""
+		if addon > 0 {
+			n, err := tx.ExecContext(ctx,
+				`UPDATE bidder
+				    SET saldo_tersedia = saldo_tersedia - ?
+				  WHERE id = ? AND saldo_tersedia >= ?`,
+				addon, winnerID, addon)
+			if err != nil {
+				return err
+			}
+			if cnt, _ := n.RowsAffected(); cnt == 0 {
+				pendingNote = fmt.Sprintf("Pelunasan pajak+layanan Rp%d tertunda; saldo bidder %d tidak cukup",
+					addon, winnerID)
+			}
+		}
+
+		status := "Menunggu Serah Terima Aset"
+		catatan := "Pelunasan via saldo tertahan; menunggu konfirmasi serah terima aset"
+		if pendingNote != "" {
+			catatan = pendingNote
+		}
+
+		trx := domain.TransaksiEscrow{
+			KodeTransaksi:      fmt.Sprintf("ALO-TRX-%s-%d", now.Format("20060102150405"), winnerID),
+			IDSesiLelang:       sesiID,
+			IDBidder:           winnerID,
+			IDMetodePembayaran: a.cfg.DefaultMetodeID,
+			IDJenisPajak:       a.cfg.DefaultTaxID,
+			HargaTerbentuk:     harga,
+			BiayaAplikasi:      biayaAplikasi,
+			NominalPajak:       pajak,
+			TotalBayarBidder:   totalBayar,
+			DanaBersihSeller:   danaBersih,
+			WaktuTransaksi:     now,
+			StatusSerahTerima:  status,
+			CatatanTransaksi:   catatan,
+		}
+		id, err := a.escrow.InsertTransaksi(ctx, tx, trx)
+		if err != nil {
+			return err
+		}
+
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sesi_lelang SET status_sesi = 'Selesai' WHERE id = ?`, s.ID); err != nil {
+			return err
+		}
+
+		res.TransaksiID = id
+		res.WinnerID = &winnerID
+		res.Transaksi = trx
+		res.Transaksi.ID = int(id)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if !res.NoWinner {
+		a.publishAuctionSettled(ctx, res)
+	}
+	return res, nil
+}
+
+// loadTaxRuleTx resolves the settlement tax/payment rule. It is a
+// plain read; reference tables rarely change so no lock needed.
+func (a *AuctionService) loadTaxRuleTx(ctx context.Context, tx *sql.Tx) (*repository.TaxRule, error) {
+	// Use the shared DB handle for reference data (not the tx),
+	// keeping row locks scoped to the money tables.
+	return a.escrow.LoadTaxRule(ctx, a.cfg.DefaultTaxID, a.cfg.DefaultMetodeID)
+}
+
+// SettleDue runs one settlement-tick: finalises every Aktif session
+// whose deadline has passed.
+func (a *AuctionService) SettleDue(ctx context.Context) (int, error) {
+	ids, err := a.sess.DueSessions(ctx, time.Now())
+	if err != nil {
+		return 0, err
+	}
+	settled := 0
+	for _, id := range ids {
+		if _, err := a.SettleSession(ctx, id); err != nil {
+			// One failure must not stall the rest; log and continue.
+			a.log.Error("settle session failed", "sesi", id, "err", err)
+			continue
+		}
+		settled++
+	}
+	return settled, nil
+}
+
+func (a *AuctionService) publishAuctionEnded(ctx context.Context, sesiID int, winner *int, reason string) {
+	_ = a.pubs.Publish(ctx, publisher.EventEnvelope{
+		Version: 1,
+		Event:   publisher.EventAuctionEnded,
+		Source:  "alosaurus-backend-go",
+		Data:    map[string]any{"sesi_id": sesiID, "winner_id": winner, "reason": reason},
+	})
+}
+
+func (a *AuctionService) publishAuctionSettled(ctx context.Context, res *SettlementResult) {
+	_ = a.pubs.Publish(ctx, publisher.EventEnvelope{
+		Version: 1,
+		Event:   publisher.EventAuctionSettled,
+		Source:  "alosaurus-backend-go",
+		Data:    res,
+	})
+}
