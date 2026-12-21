@@ -6,6 +6,11 @@ Owns the REST API for the Java desktop client, the ACID escrow engine
 (auction settlement, anti-snipe, tax/fee calculation), and the direct
 HTTP event bridge that pushes JSON events to `alosaurus-realtime-ws`.
 
+Companion repositories:
+- Client-tier (Java Swing): https://github.com/Blues24/alosaurus-client-tier
+- WebSocket service (Node.js): https://github.com/Blues24/alosaurus-wss
+- Database & dummy data generator: https://github.com/Blues24/alosaurus-db
+
 ## Layout
 
 ```
@@ -40,5 +45,5 @@ go run ./cmd/api
 | POST   | /api/v1/auctions/{id}/settle | finalise session into transaksi_escrow |
 | GET    | /api/v1/escrow/{id}          | fetch settlement record |
 
-Machine error codes in responses: `400/401/403/404/409/422/424/402`
+Machine error codes in responses: `400/401/402/403/404/409/413/422`
 mapped from typed service errors (see `service` package).

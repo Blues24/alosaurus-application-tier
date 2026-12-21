@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	"alosaurus-backend-go/internal/domain"
 )
@@ -112,23 +111,4 @@ func (r *EscrowRepo) GetTransaksi(ctx context.Context, id int) (*domain.Transaks
 		return nil, fmt.Errorf("get transaksi %d: %w", id, err)
 	}
 	return t, nil
-}
-
-// ConfirmHandover marks a settlement as "Selesai - Dana Cair ke Seller"
-// and releases the bidder's held balance to the platform's outflow
-// (seller payout is modelled as money leaving escrow, not credited to a
-// seller wallet column in this schema).
-func (r *EscrowRepo) ConfirmHandover(ctx context.Context, tx *sql.Tx, transaksiID int, at time.Time) error {
-	res, err := tx.ExecContext(ctx,
-		`UPDATE transaksi_escrow
-		    SET status_serah_terima = 'Selesai - Dana Cair ke Seller'
-		  WHERE id = ? AND status_serah_terima <> 'Selesai - Dana Cair ke Seller'`,
-		transaksiID)
-	if err != nil {
-		return fmt.Errorf("confirm handover: %w", err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("transaksi %d already settled", transaksiID)
-	}
-	return nil
 }
