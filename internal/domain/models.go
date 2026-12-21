@@ -63,6 +63,8 @@ type Bidder struct {
 	SaldoTersedia int64  `json:"saldo_tersedia"`
 	SaldoTertahan int64  `json:"saldo_tertahan"`
 	StatusAkun    string `json:"status_akun"`
+	Role          string `json:"role"`
+	PasswordHash  string `json:"-"`
 }
 
 // ---- Catalogue ------------------------------------------------------------

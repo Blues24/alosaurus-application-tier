@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"alosaurus-backend-go/internal/domain"
 	"alosaurus-backend-go/internal/repository"
 )
@@ -19,8 +21,8 @@ import (
 var (
 	// ErrInvalidToken is returned when a bearer token is malformed or expired.
 	ErrInvalidToken = errors.New("invalid or expired token")
-	// ErrIdentityMismatch: the bidder's email does not match the claimed one.
-	ErrIdentityMismatch = errors.New("email does not match bidder record")
+	// ErrIdentityMismatch: credentials do not match the bidder record.
+	ErrIdentityMismatch = errors.New("invalid bidder credentials")
 )
 
 // AuthResult is returned from a successful login.
@@ -48,12 +50,9 @@ func NewAuthService(b *repository.BidderRepo, secret string, ttl time.Duration, 
 	return &AuthService{bidders: b, secret: []byte(secret), ttl: ttl, log: log}
 }
 
-// Login authenticates a bidder by (id, email) pair and mints a token.
-// The email check is the "password" in this schema: the bidder table
-// has no credential column, so possession of both the account id and
-// the registered email is the identity proof (matches the 500K dump
-// where saldo and email are the only personal fields).
-func (s *AuthService) Login(ctx context.Context, bidderID int, email string) (*AuthResult, error) {
+// Login authenticates a bidder by (id, email, password) against the stored
+// bcrypt password_hash and mints a token.
+func (s *AuthService) Login(ctx context.Context, bidderID int, email, password string) (*AuthResult, error) {
 	b, err := s.bidders.Get(ctx, bidderID)
 	if errors.Is(err, repository.ErrNotFound) {
 		return nil, fmt.Errorf("%w: %d", ErrIdentityMismatch, bidderID)
@@ -63,6 +62,10 @@ func (s *AuthService) Login(ctx context.Context, bidderID int, email string) (*A
 	}
 	if b.Email != email {
 		s.log.Warn("login: email mismatch", "bidder", bidderID)
+		return nil, ErrIdentityMismatch
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(b.PasswordHash), []byte(password)); err != nil {
+		s.log.Warn("login: password mismatch", "bidder", bidderID)
 		return nil, ErrIdentityMismatch
 	}
 	token, err := s.Issue(b.ID)

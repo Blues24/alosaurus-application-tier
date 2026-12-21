@@ -164,7 +164,7 @@ func newTestAuctionSvc(t *testing.T, f *fakeDB, cfg config.Config) (*AuctionServ
 
 var (
 	sesiCols   = []string{"id", "id_kurasi_lot", "waktu_mulai", "waktu_selesai", "kelipatan_bid", "harga_saat_ini", "id_pemenang_sementara", "status_sesi"}
-	bidderCols = []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}
+	bidderCols = []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}
 	trxCols    = []string{"id", "kode_transaksi", "id_sesi_lelang", "id_bidder", "id_metode_pembayaran", "id_jenis_pajak", "harga_terbentuk", "biaya_aplikasi", "nominal_pajak", "total_bayar_bidder", "dana_bersih_seller", "waktu_transaksi", "status_serah_terima", "catatan_transaksi"}
 )
 
@@ -306,8 +306,8 @@ func TestAuctionService_PlaceBid_ValidationAndGuards(t *testing.T) {
 			wantErr   error
 		}{
 			{name: "missing bidder", bidderRow: nil, wantErr: repository.ErrNotFound},
-			{name: "restricted account", bidderRow: []driver.Value{int64(2), "B", "b@e.c", int64(99999), int64(0), "Diblokir"}, wantErr: ErrAccountRestricted},
-			{name: "insufficient funds", bidderRow: []driver.Value{int64(2), "B", "b@e.c", int64(100), int64(0), "Aktif"}, holdRows: 0, wantErr: ErrInsufficientFunds},
+			{name: "restricted account", bidderRow: []driver.Value{int64(2), "B", "b@e.c", int64(99999), int64(0), "Diblokir", "bidder", ""}, wantErr: ErrAccountRestricted},
+			{name: "insufficient funds", bidderRow: []driver.Value{int64(2), "B", "b@e.c", int64(100), int64(0), "Aktif", "bidder", ""}, holdRows: 0, wantErr: ErrInsufficientFunds},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -365,7 +365,7 @@ func TestAuctionService_PlaceBid_EscrowHoldsAndAntiSnipe(t *testing.T) {
 				case strings.Contains(q, "id_seller"):
 					return &fakeRows{cols: []string{"id_seller"}, data: [][]driver.Value{{int64(99)}}}, nil
 				default:
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(2), "Budi", "b@e.c", int64(50000), int64(0), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(2), "Budi", "b@e.c", int64(50000), int64(0), "Aktif", "bidder", ""}}}, nil
 				}
 			},
 			execFn: func(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
@@ -419,7 +419,7 @@ func TestAuctionService_PlaceBid_EscrowHoldsAndAntiSnipe(t *testing.T) {
 				case strings.Contains(q, "id_seller"):
 					return &fakeRows{cols: []string{"id_seller"}, data: [][]driver.Value{{int64(99)}}}, nil
 				default:
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(8), "Siti", "s@e.c", int64(50000), int64(0), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(8), "Siti", "s@e.c", int64(50000), int64(0), "Aktif", "bidder", ""}}}, nil
 				}
 			},
 			execFn: func(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
@@ -465,7 +465,7 @@ func TestAuctionService_PlaceBid_EscrowHoldsAndAntiSnipe(t *testing.T) {
 				case strings.Contains(q, "id_seller"):
 					return &fakeRows{cols: []string{"id_seller"}, data: [][]driver.Value{{int64(99)}}}, nil
 				default:
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(50000), int64(2000), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(50000), int64(2000), "Aktif", "bidder", ""}}}, nil
 				}
 			},
 			execFn: func(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
@@ -502,7 +502,7 @@ func TestAuctionService_PlaceBid_EscrowHoldsAndAntiSnipe(t *testing.T) {
 				case strings.Contains(q, "id_seller"):
 					return &fakeRows{cols: []string{"id_seller"}, data: [][]driver.Value{{int64(99)}}}, nil
 				default:
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(8), "Siti", "s@e.c", int64(50000), int64(0), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(8), "Siti", "s@e.c", int64(50000), int64(0), "Aktif", "bidder", ""}}}, nil
 				}
 			},
 			execFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
@@ -552,7 +552,7 @@ func TestAuctionService_PlaceBid_EscrowHoldsAndAntiSnipe(t *testing.T) {
 						case strings.Contains(q, "id_seller"):
 							return &fakeRows{cols: []string{"id_seller"}, data: [][]driver.Value{{int64(99)}}}, nil
 						default:
-							return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(2), "B", "b@e.c", int64(50000), int64(0), "Aktif"}}}, nil
+							return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(2), "B", "b@e.c", int64(50000), int64(0), "Aktif", "bidder", ""}}}, nil
 						}
 					},
 					execFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Result, error) {
@@ -736,7 +736,7 @@ func TestAuctionService_SettleSession(t *testing.T) {
 						int64(42), int64(10), now.Add(-time.Hour), now.Add(-time.Minute), int64(500), int64(2_000_000), int64(7), "Aktif",
 					}}}, nil
 				case strings.Contains(q, "FROM bidder"):
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(100_000), int64(2_000_000), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(100_000), int64(2_000_000), "Aktif", "bidder", ""}}}, nil
 				case strings.Contains(q, "FROM jenis_pajak"):
 					return &fakeRows{cols: []string{"id", "persentase_tarif", "dasar_pengenaan", "id", "biaya_layanan_tetap"}, data: [][]driver.Value{{int64(3), 12.00, "biaya_aplikasi", int64(1), int64(1500)}}}, nil
 				default:
@@ -803,7 +803,7 @@ func TestAuctionService_SettleSession(t *testing.T) {
 						int64(42), int64(10), now.Add(-time.Hour), now.Add(-time.Minute), int64(500), int64(2_000_000), int64(7), "Aktif",
 					}}}, nil
 				case strings.Contains(q, "FROM bidder"):
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(0), int64(2_000_000), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(0), int64(2_000_000), "Aktif", "bidder", ""}}}, nil
 				case strings.Contains(q, "FROM jenis_pajak"):
 					return &fakeRows{cols: []string{"id", "persentase_tarif", "dasar_pengenaan", "id", "biaya_layanan_tetap"}, data: [][]driver.Value{{int64(3), 12.00, "biaya_aplikasi", int64(1), int64(1500)}}}, nil
 				default:
@@ -839,7 +839,7 @@ func TestAuctionService_SettleSession(t *testing.T) {
 						int64(42), int64(10), now.Add(-time.Hour), now.Add(-time.Minute), int64(500), int64(2_000_000), int64(7), "Aktif",
 					}}}, nil
 				case strings.Contains(q, "FROM bidder"):
-					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(100_000), int64(0), "Aktif"}}}, nil
+					return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(7), "Budi", "b@e.c", int64(100_000), int64(0), "Aktif", "bidder", ""}}}, nil
 				case strings.Contains(q, "FROM jenis_pajak"):
 					return &fakeRows{cols: []string{"id", "persentase_tarif", "dasar_pengenaan", "id", "biaya_layanan_tetap"}, data: [][]driver.Value{{int64(3), 12.00, "biaya_aplikasi", int64(1), int64(1500)}}}, nil
 				default:

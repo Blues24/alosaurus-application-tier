@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"alosaurus-backend-go/internal/config"
 	"alosaurus-backend-go/internal/database"
 	"alosaurus-backend-go/internal/domain"
@@ -280,6 +282,12 @@ func TestHandler_Health(t *testing.T) {
 }
 
 func TestHandler_Login(t *testing.T) {
+	bidderCols := []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}
+	pwHash, err := bcrypt.GenerateFromPassword([]byte("secret123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+
 	t.Run("invalid JSON -> 400", func(t *testing.T) {
 		_, _, mux := newTestHarness(t, &fakeDB{})
 		rec := httptest.NewRecorder()
@@ -289,15 +297,15 @@ func TestHandler_Login(t *testing.T) {
 
 	t.Run("oversized body -> 413", func(t *testing.T) {
 		_, _, mux := newTestHarness(t, &fakeDB{})
-		big := `{"bidderId":1,"email":"` + strings.Repeat("a", maxRequestBodyBytes+10) + `"}`
+		big := `{"bidderId":1,"email":"` + strings.Repeat("a", maxRequestBodyBytes+10) + `","password":"secret123"}`
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(big)))
 		assertErrorResponse(t, rec, http.StatusRequestEntityTooLarge)
 	})
 
-	t.Run("missing bidderId or email -> 400", func(t *testing.T) {
+	t.Run("missing bidderId, email, or password -> 400", func(t *testing.T) {
 		_, _, mux := newTestHarness(t, &fakeDB{})
-		for _, body := range []string{`{"bidderId":0,"email":"a@b.c"}`, `{"bidderId":1,"email":""}`} {
+		for _, body := range []string{`{"bidderId":0,"email":"a@b.c","password":"p"}`, `{"bidderId":1,"email":"","password":"p"}`, `{"bidderId":1,"email":"a@b.c","password":""}`} {
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(body)))
 			assertErrorResponse(t, rec, http.StatusBadRequest)
@@ -308,24 +316,38 @@ func TestHandler_Login(t *testing.T) {
 		_, _, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
 				return &fakeRows{
-					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"},
-					data: [][]driver.Value{{int64(1), "Budi", "real@example.com", int64(1000), int64(0), "Aktif"}},
+					cols: bidderCols,
+					data: [][]driver.Value{{int64(1), "Budi", "real@example.com", int64(1000), int64(0), "Aktif", "bidder", string(pwHash)}},
 				}, nil
 			},
 		})
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":1,"email":"wrong@example.com"}`)))
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":1,"email":"wrong@example.com","password":"secret123"}`)))
+		assertErrorResponse(t, rec, http.StatusUnauthorized)
+	})
+
+	t.Run("wrong password -> 401", func(t *testing.T) {
+		_, _, mux := newTestHarness(t, &fakeDB{
+			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{
+					cols: bidderCols,
+					data: [][]driver.Value{{int64(1), "Budi", "real@example.com", int64(1000), int64(0), "Aktif", "bidder", string(pwHash)}},
+				}, nil
+			},
+		})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":1,"email":"real@example.com","password":"bad"}`)))
 		assertErrorResponse(t, rec, http.StatusUnauthorized)
 	})
 
 	t.Run("missing bidder -> 401", func(t *testing.T) {
 		_, _, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}}, nil
+				return &fakeRows{cols: bidderCols}, nil
 			},
 		})
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":99,"email":"a@b.c"}`)))
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":99,"email":"a@b.c","password":"secret123"}`)))
 		assertErrorResponse(t, rec, http.StatusUnauthorized)
 	})
 
@@ -336,32 +358,35 @@ func TestHandler_Login(t *testing.T) {
 			},
 		})
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":1,"email":"a@b.c"}`)))
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":1,"email":"a@b.c","password":"secret123"}`)))
 		ae := assertErrorResponse(t, rec, http.StatusInternalServerError)
 		if ae.Message != "internal error" || strings.Contains(rec.Body.String(), "secret-db-password-leak") {
 			t.Fatalf("500 error leaked details: %s", rec.Body.String())
 		}
 	})
 
-	t.Run("success -> 200", func(t *testing.T) {
+	t.Run("success -> 200 and omits password_hash", func(t *testing.T) {
 		_, _, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
 				return &fakeRows{
-					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"},
-					data: [][]driver.Value{{int64(5), "Budi", "budi@example.com", int64(50000), int64(0), "Aktif"}},
+					cols: bidderCols,
+					data: [][]driver.Value{{int64(5), "Budi", "budi@example.com", int64(50000), int64(0), "Aktif", "operator", string(pwHash)}},
 				}, nil
 			},
 		})
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":5,"email":"budi@example.com"}`)))
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"bidderId":5,"email":"budi@example.com","password":"secret123"}`)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), string(pwHash)) || strings.Contains(rec.Body.String(), "password_hash") {
+			t.Fatalf("login response leaked password hash: %s", rec.Body.String())
 		}
 		var res service.AuthResult
 		if err := json.NewDecoder(rec.Body).Decode(&res); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if res.Token == "" || res.Bidder == nil || res.Bidder.ID != 5 {
+		if res.Token == "" || res.Bidder == nil || res.Bidder.ID != 5 || res.Bidder.Role != "operator" {
 			t.Fatalf("unexpected AuthResult: %+v", res)
 		}
 	})
@@ -417,8 +442,8 @@ func TestHandler_BidderMe(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
 				return &fakeRows{
-					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"},
-					data: [][]driver.Value{{int64(2), "Ani", "ani@example.com", int64(9000), int64(100), "Aktif"}},
+					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"},
+					data: [][]driver.Value{{int64(2), "Ani", "ani@example.com", int64(9000), int64(100), "Aktif", "bidder", ""}},
 				}, nil
 			},
 		})
@@ -441,7 +466,7 @@ func TestHandler_BidderMe(t *testing.T) {
 	t.Run("404", func(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}}, nil
+				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}}, nil
 			},
 		})
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/bidder/me", nil)
@@ -550,7 +575,7 @@ func TestHandler_PlaceBid(t *testing.T) {
 	start := now.Add(-time.Hour)
 	end := now.Add(time.Hour)
 	sesiCols := []string{"id", "id_kurasi_lot", "waktu_mulai", "waktu_selesai", "kelipatan_bid", "harga_saat_ini", "id_pemenang_sementara", "status_sesi"}
-	bidderCols := []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}
+	bidderCols := []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}
 
 	t.Run("invalid JSON -> 400 and oversized -> 413", func(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{})
@@ -638,7 +663,7 @@ func TestHandler_PlaceBid(t *testing.T) {
 			sesiFound:  true,
 			statusSesi: "Aktif",
 			sellerID:   99,
-			bidderRow:  []driver.Value{int64(2), "Budi", "b@e.com", int64(50000), int64(0), "Ditangguhkan"},
+			bidderRow:  []driver.Value{int64(2), "Budi", "b@e.com", int64(50000), int64(0), "Ditangguhkan", "bidder", ""},
 			wantCode:   http.StatusForbidden,
 		},
 		{
@@ -648,7 +673,7 @@ func TestHandler_PlaceBid(t *testing.T) {
 			sesiFound:  true,
 			statusSesi: "Aktif",
 			sellerID:   99,
-			bidderRow:  []driver.Value{int64(2), "Budi", "b@e.com", int64(100), int64(0), "Aktif"},
+			bidderRow:  []driver.Value{int64(2), "Budi", "b@e.com", int64(100), int64(0), "Aktif", "bidder", ""},
 			holdRows:   0,
 			wantCode:   http.StatusPaymentRequired,
 		},
@@ -659,7 +684,7 @@ func TestHandler_PlaceBid(t *testing.T) {
 			sesiFound:  true,
 			statusSesi: "Aktif",
 			sellerID:   99,
-			bidderRow:  []driver.Value{int64(2), "Budi", "b@e.com", int64(50000), int64(0), "Aktif"},
+			bidderRow:  []driver.Value{int64(2), "Budi", "b@e.com", int64(50000), int64(0), "Aktif", "bidder", ""},
 			holdRows:   1,
 			wantCode:   http.StatusCreated,
 		},
@@ -779,12 +804,41 @@ func TestHandler_AuctionBids(t *testing.T) {
 func TestHandler_SettleAndEscrow(t *testing.T) {
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	later := now.Add(time.Hour)
+	bidderCols := []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}
 	trxCols := []string{"id", "kode_transaksi", "id_sesi_lelang", "id_bidder", "id_metode_pembayaran", "id_jenis_pajak", "harga_terbentuk", "biaya_aplikasi", "nominal_pajak", "total_bayar_bidder", "dana_bersih_seller", "waktu_transaksi", "status_serah_terima", "catatan_transaksi"}
 	sesiCols := []string{"id", "id_kurasi_lot", "waktu_mulai", "waktu_selesai", "kelipatan_bid", "harga_saat_ini", "id_pemenang_sementara", "status_sesi"}
+	opRow := func(role string) driver.Rows {
+		return &fakeRows{cols: bidderCols, data: [][]driver.Value{{int64(1), "Op", "op@e.c", int64(0), int64(0), "Aktif", role, ""}}}
+	}
 
-	t.Run("POST /api/v1/auctions/{id}/settle 200", func(t *testing.T) {
+	t.Run("regular bidder forbidden on settle and escrow", func(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM bidder") {
+					return opRow("bidder"), nil
+				}
+				return nil, errors.New("unexpected query: " + q)
+			},
+		})
+		tok := mustToken(t, auth, 1)
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodPost, "/api/v1/auctions/1/settle"},
+			{http.MethodGet, "/api/v1/escrow/77"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer "+tok)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			assertErrorResponse(t, rec, http.StatusForbidden)
+		}
+	})
+
+	t.Run("POST /api/v1/auctions/{id}/settle 200 (operator)", func(t *testing.T) {
+		_, auth, mux := newTestHarness(t, &fakeDB{
+			queryFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM bidder") {
+					return opRow("operator"), nil
+				}
 				if strings.Contains(q, "FROM transaksi_escrow") {
 					return &fakeRows{cols: trxCols, data: [][]driver.Value{{
 						int64(77), "ALO-TRX-20261221100000-77", int64(1), int64(5), int64(1), int64(3),
@@ -807,9 +861,12 @@ func TestHandler_SettleAndEscrow(t *testing.T) {
 		}
 	})
 
-	t.Run("POST /api/v1/auctions/{id}/settle 404", func(t *testing.T) {
+	t.Run("POST /api/v1/auctions/{id}/settle 404 (admin)", func(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM bidder") {
+					return opRow("admin"), nil
+				}
 				if strings.Contains(q, "FROM transaksi_escrow") {
 					return &fakeRows{cols: trxCols}, nil
 				}
@@ -826,6 +883,9 @@ func TestHandler_SettleAndEscrow(t *testing.T) {
 	t.Run("POST /api/v1/auctions/{id}/settle 409 ErrSessionFinalised", func(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{
 			queryFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM bidder") {
+					return opRow("operator"), nil
+				}
 				if strings.Contains(q, "FROM transaksi_escrow") {
 					return &fakeRows{cols: trxCols}, nil
 				}
@@ -841,9 +901,12 @@ func TestHandler_SettleAndEscrow(t *testing.T) {
 		assertErrorResponse(t, rec, http.StatusConflict)
 	})
 
-	t.Run("GET /api/v1/escrow/{id} 200 and 404", func(t *testing.T) {
+	t.Run("GET /api/v1/escrow/{id} 200 and 404 (operator)", func(t *testing.T) {
 		_, auth, mux := newTestHarness(t, &fakeDB{
-			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+			queryFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM bidder") {
+					return opRow("operator"), nil
+				}
 				return &fakeRows{cols: trxCols, data: [][]driver.Value{{
 					int64(77), "ALO-TRX-77", int64(1), int64(5), int64(1), int64(3),
 					int64(10000), int64(500), int64(60), int64(11560), int64(9500), now, "Menunggu Serah Terima Aset", "ok",
@@ -859,7 +922,10 @@ func TestHandler_SettleAndEscrow(t *testing.T) {
 		}
 
 		_, authNF, muxNF := newTestHarness(t, &fakeDB{
-			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+			queryFn: func(_ context.Context, q string, _ []driver.NamedValue) (driver.Rows, error) {
+				if strings.Contains(q, "FROM bidder") {
+					return opRow("operator"), nil
+				}
 				return &fakeRows{cols: trxCols}, nil
 			},
 		})

@@ -24,11 +24,12 @@ func NewBidderRepo(db *sql.DB) *BidderRepo { return &BidderRepo{db: db} }
 // Get returns a bidder by ID.
 func (r *BidderRepo) Get(ctx context.Context, id int) (*domain.Bidder, error) {
 	row := r.db.QueryRowContext(ctx,
-		`SELECT id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun
+		`SELECT id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun, role, password_hash
 		   FROM bidder WHERE id = ?`, id)
 	b := &domain.Bidder{}
 	if err := row.Scan(&b.ID, &b.NamaBidder, &b.Email,
-		&b.SaldoTersedia, &b.SaldoTertahan, &b.StatusAkun); err != nil {
+		&b.SaldoTersedia, &b.SaldoTertahan, &b.StatusAkun,
+		&b.Role, &b.PasswordHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -40,11 +41,12 @@ func (r *BidderRepo) Get(ctx context.Context, id int) (*domain.Bidder, error) {
 // GetForUpdate locks the bidder row (must run inside a transaction).
 func (r *BidderRepo) GetForUpdate(ctx context.Context, tx *sql.Tx, id int) (*domain.Bidder, error) {
 	row := tx.QueryRowContext(ctx,
-		`SELECT id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun
+		`SELECT id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun, role, password_hash
 		   FROM bidder WHERE id = ? FOR UPDATE`, id)
 	b := &domain.Bidder{}
 	if err := row.Scan(&b.ID, &b.NamaBidder, &b.Email,
-		&b.SaldoTersedia, &b.SaldoTertahan, &b.StatusAkun); err != nil {
+		&b.SaldoTersedia, &b.SaldoTertahan, &b.StatusAkun,
+		&b.Role, &b.PasswordHash); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrNotFound
 		}

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"alosaurus-backend-go/internal/domain"
 	"alosaurus-backend-go/internal/repository"
 )
@@ -158,16 +160,20 @@ func TestComputeFees_ZeroAndRoundingCases(t *testing.T) {
 
 func TestAuthService_Login(t *testing.T) {
 	ctx := context.Background()
-	cols := []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}
+	cols := []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}
+	pwHash, err := bcrypt.GenerateFromPassword([]byte("secret123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
 
 	t.Run("success", func(t *testing.T) {
 		db, _ := openFakeDB(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return &fakeRows{cols: cols, data: [][]driver.Value{{int64(7), "Budi", "budi@example.com", int64(5000), int64(0), "Aktif"}}}, nil
+				return &fakeRows{cols: cols, data: [][]driver.Value{{int64(7), "Budi", "budi@example.com", int64(5000), int64(0), "Aktif", "bidder", string(pwHash)}}}, nil
 			},
 		})
 		auth := NewAuthService(repository.NewBidderRepo(db), "sec", time.Hour, nil)
-		res, err := auth.Login(ctx, 7, "budi@example.com")
+		res, err := auth.Login(ctx, 7, "budi@example.com", "secret123")
 		if err != nil {
 			t.Fatalf("Login err = %v", err)
 		}
@@ -187,7 +193,7 @@ func TestAuthService_Login(t *testing.T) {
 			},
 		})
 		auth := NewAuthService(repository.NewBidderRepo(db), "sec", time.Hour, nil)
-		if _, err := auth.Login(ctx, 7, "budi@example.com"); !errors.Is(err, ErrIdentityMismatch) {
+		if _, err := auth.Login(ctx, 7, "budi@example.com", "secret123"); !errors.Is(err, ErrIdentityMismatch) {
 			t.Fatalf("err = %v, want ErrIdentityMismatch", err)
 		}
 	})
@@ -195,11 +201,23 @@ func TestAuthService_Login(t *testing.T) {
 	t.Run("wrong email -> ErrIdentityMismatch", func(t *testing.T) {
 		db, _ := openFakeDB(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return &fakeRows{cols: cols, data: [][]driver.Value{{int64(7), "Budi", "real@example.com", int64(5000), int64(0), "Aktif"}}}, nil
+				return &fakeRows{cols: cols, data: [][]driver.Value{{int64(7), "Budi", "real@example.com", int64(5000), int64(0), "Aktif", "bidder", string(pwHash)}}}, nil
 			},
 		})
 		auth := NewAuthService(repository.NewBidderRepo(db), "sec", time.Hour, nil)
-		if _, err := auth.Login(ctx, 7, "other@example.com"); !errors.Is(err, ErrIdentityMismatch) {
+		if _, err := auth.Login(ctx, 7, "other@example.com", "secret123"); !errors.Is(err, ErrIdentityMismatch) {
+			t.Fatalf("err = %v, want ErrIdentityMismatch", err)
+		}
+	})
+
+	t.Run("wrong password -> ErrIdentityMismatch", func(t *testing.T) {
+		db, _ := openFakeDB(t, &fakeDB{
+			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+				return &fakeRows{cols: cols, data: [][]driver.Value{{int64(7), "Budi", "budi@example.com", int64(5000), int64(0), "Aktif", "bidder", string(pwHash)}}}, nil
+			},
+		})
+		auth := NewAuthService(repository.NewBidderRepo(db), "sec", time.Hour, nil)
+		if _, err := auth.Login(ctx, 7, "budi@example.com", "wrong-pass"); !errors.Is(err, ErrIdentityMismatch) {
 			t.Fatalf("err = %v, want ErrIdentityMismatch", err)
 		}
 	})
@@ -212,7 +230,7 @@ func TestAuthService_Login(t *testing.T) {
 			},
 		})
 		auth := NewAuthService(repository.NewBidderRepo(db), "sec", time.Hour, nil)
-		if _, err := auth.Login(ctx, 7, "budi@example.com"); !errors.Is(err, dbErr) {
+		if _, err := auth.Login(ctx, 7, "budi@example.com", "secret123"); !errors.Is(err, dbErr) {
 			t.Fatalf("err = %v, want %v", err, dbErr)
 		}
 	})

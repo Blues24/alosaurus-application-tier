@@ -115,8 +115,8 @@ func TestBidderRepo_GetAndGetForUpdate(t *testing.T) {
 					t.Errorf("args = %+v", args)
 				}
 				return &fakeRows{
-					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"},
-					data: [][]driver.Value{{int64(7), "Budi", "budi@example.com", int64(1000), int64(200), "Aktif"}},
+					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"},
+					data: [][]driver.Value{{int64(7), "Budi", "budi@example.com", int64(1000), int64(200), "Aktif", "operator", "$2a$04$hash"}},
 				}, nil
 			},
 		})
@@ -124,7 +124,7 @@ func TestBidderRepo_GetAndGetForUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Get err = %v", err)
 		}
-		if b.ID != 7 || b.NamaBidder != "Budi" || b.Email != "budi@example.com" || b.SaldoTersedia != 1000 || b.SaldoTertahan != 200 || b.StatusAkun != "Aktif" {
+		if b.ID != 7 || b.NamaBidder != "Budi" || b.Email != "budi@example.com" || b.SaldoTersedia != 1000 || b.SaldoTertahan != 200 || b.StatusAkun != "Aktif" || b.Role != "operator" || b.PasswordHash != "$2a$04$hash" {
 			t.Fatalf("got bidder %+v", b)
 		}
 	})
@@ -132,7 +132,7 @@ func TestBidderRepo_GetAndGetForUpdate(t *testing.T) {
 	t.Run("Get ErrNotFound", func(t *testing.T) {
 		db := openFakeDB(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}}, nil
+				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}}, nil
 			},
 		})
 		if _, err := NewBidderRepo(db).Get(ctx, 99); !errors.Is(err, ErrNotFound) {
@@ -158,8 +158,8 @@ func TestBidderRepo_GetAndGetForUpdate(t *testing.T) {
 					t.Errorf("GetForUpdate missing FOR UPDATE: %s", q)
 				}
 				return &fakeRows{
-					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"},
-					data: [][]driver.Value{{int64(8), "Siti", "siti@example.com", int64(5000), int64(0), "Aktif"}},
+					cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"},
+					data: [][]driver.Value{{int64(8), "Siti", "siti@example.com", int64(5000), int64(0), "Aktif", "bidder", "$2a$04$hash2"}},
 				}, nil
 			},
 		})
@@ -168,7 +168,7 @@ func TestBidderRepo_GetAndGetForUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetForUpdate err = %v", err)
 		}
-		if b.ID != 8 || b.Email != "siti@example.com" {
+		if b.ID != 8 || b.Email != "siti@example.com" || b.Role != "bidder" || b.PasswordHash != "$2a$04$hash2" {
 			t.Fatalf("got %+v", b)
 		}
 	})
@@ -176,7 +176,7 @@ func TestBidderRepo_GetAndGetForUpdate(t *testing.T) {
 	t.Run("GetForUpdate ErrNotFound", func(t *testing.T) {
 		db := openFakeDB(t, &fakeDB{
 			queryFn: func(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
-				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun"}}, nil
+				return &fakeRows{cols: []string{"id", "nama_bidder", "email", "saldo_tersedia", "saldo_tertahan", "status_akun", "role", "password_hash"}}, nil
 			},
 		})
 		tx := mustBegin(t, db)

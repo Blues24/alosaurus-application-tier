@@ -135,10 +135,34 @@ func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// requireOperator authenticates the request and verifies the caller holds
+// an operator or admin role in the database.
+func (h *Handler) requireOperator(w http.ResponseWriter, r *http.Request) (int, bool) {
+	id, ok := h.authed(w, r)
+	if !ok {
+		return 0, false
+	}
+	b, err := h.bids.Get(r.Context(), id)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(w, http.StatusUnauthorized, service.ErrInvalidToken)
+		return 0, false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return 0, false
+	}
+	if b.Role != "operator" && b.Role != "admin" {
+		writeError(w, http.StatusForbidden, errors.New("operator or admin role required"))
+		return 0, false
+	}
+	return id, true
+}
+
 // POST /api/v1/auth/login
 type loginReq struct {
 	BidderID int    `json:"bidderId"`
 	Email    string `json:"email"`
+	Password string `json:"password"`
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -146,11 +170,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.BidderID <= 0 || req.Email == "" {
-		writeError(w, http.StatusBadRequest, errors.New("bidderId and email required"))
+	if req.BidderID <= 0 || req.Email == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, errors.New("bidderId, email, and password required"))
 		return
 	}
-	res, err := h.auth.Login(r.Context(), req.BidderID, req.Email)
+	res, err := h.auth.Login(r.Context(), req.BidderID, req.Email, req.Password)
 	if err != nil {
 		if errors.Is(err, service.ErrIdentityMismatch) {
 			writeError(w, http.StatusUnauthorized, err)
@@ -268,7 +292,7 @@ func (h *Handler) auctionBids(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/v1/auctions/{id}/settle
 func (h *Handler) settle(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.authed(w, r); !ok {
+	if _, ok := h.requireOperator(w, r); !ok {
 		return
 	}
 	id, ok := pathID(w, r)
@@ -293,7 +317,7 @@ func (h *Handler) settle(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/v1/escrow/{id}
 func (h *Handler) getTransaksi(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.authed(w, r); !ok {
+	if _, ok := h.requireOperator(w, r); !ok {
 		return
 	}
 	id, ok := pathID(w, r)

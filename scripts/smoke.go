@@ -27,17 +27,20 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const apiBase = "http://127.0.0.1:8081"
 
 const (
-	smokeSesi   = 500004 // all > dump ranges; ids must stay distinct per table role
-	smokeItem   = 500002
-	smokeLot    = 500003
-	smokeSeller = 500001 // item owner; must NOT equal any smoke bidder
-	bidderA     = 500005
-	bidderB     = 500006
+	smokeSesi     = 500004 // all > dump ranges; ids must stay distinct per table role
+	smokeItem     = 500002
+	smokeLot      = 500003
+	smokeSeller   = 500001 // item owner; must NOT equal any smoke bidder
+	bidderA       = 500005
+	bidderB       = 500006
+	smokeOperator = 500007
+	smokePassword = "smoke-password"
 )
 
 // httpResult is the two fields we assert on from a REST call.
@@ -65,9 +68,10 @@ func main() {
 		log.Fatalf("health: %d %s", res.Code, res.Body)
 	}
 
-	step("login both bidders")
+	step("login bidders and operator")
 	tokenA := login(bidderA)
 	tokenB := login(bidderB)
+	tokenOp := login(smokeOperator)
 
 	// --- 1. Bidder A opens the session with a valid bid.
 	step("bidder A bids 1,000,000")
@@ -121,7 +125,7 @@ func main() {
 
 	// --- 4. Operator settlement.
 	step("settle session 500004")
-	res = post("/api/v1/auctions/500004/settle", tokenA, nil)
+	res = post("/api/v1/auctions/500004/settle", tokenOp, nil)
 	if res.Code != http.StatusOK {
 		log.Fatalf("settle: got %d, want 200: %s", res.Code, res.Body)
 	}
@@ -158,7 +162,7 @@ func main() {
 	step(fmt.Sprintf("settle OK: trx %d, harga=%d pajak=%d bersih=%d", st.TransaksiID, harga, pajak, bersih))
 
 	// --- 5. Idempotency: settling again must not duplicate.
-	res = post("/api/v1/auctions/500004/settle", tokenA, nil)
+	res = post("/api/v1/auctions/500004/settle", tokenOp, nil)
 	if res.Code != http.StatusOK && res.Code != http.StatusConflict {
 		log.Fatalf("second settle: got %d, want 200/409: %s", res.Code, res.Body)
 	}
@@ -212,7 +216,7 @@ func do(req *http.Request) httpResult {
 // faker emails, so the smoke bidders (ids 500001+) use our own emails.
 func login(bidderID int) string {
 	email := fmt.Sprintf("smoke-%d@example.org", bidderID)
-	res := post("/api/v1/auth/login", "", map[string]any{"bidderId": bidderID, "email": email})
+	res := post("/api/v1/auth/login", "", map[string]any{"bidderId": bidderID, "email": email, "password": smokePassword})
 	if res.Code != http.StatusOK {
 		log.Fatalf("login bidder %d: got %d: %s", bidderID, res.Code, res.Body)
 	}
@@ -248,6 +252,10 @@ func seed(db *sql.DB) {
 	// Pre-delete the smoke block so reruns after a crash (log.Fatalf
 	// skips deferred cleanup) stay idempotent.
 	deleteBlock(db, true)
+	pwHash, err := bcrypt.GenerateFromPassword([]byte(smokePassword), bcrypt.MinCost)
+	if err != nil {
+		log.Fatalf("bcrypt hash: %v", err)
+	}
 	type seedStmt struct {
 		sql  string
 		args []any
@@ -277,14 +285,19 @@ func seed(db *sql.DB) {
 			args: []any{smokeSesi, smokeLot},
 		},
 		{
-			sql: `INSERT INTO bidder (id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun)
-			 VALUES (?, 'Smoke B-A', ?, 50000000, 0, 'Aktif')`,
-			args: []any{bidderA, fmt.Sprintf("smoke-%d@example.org", bidderA)},
+			sql: `INSERT INTO bidder (id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun, role, password_hash)
+			 VALUES (?, 'Smoke B-A', ?, 50000000, 0, 'Aktif', 'bidder', ?)`,
+			args: []any{bidderA, fmt.Sprintf("smoke-%d@example.org", bidderA), string(pwHash)},
 		},
 		{
-			sql: `INSERT INTO bidder (id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun)
-			 VALUES (?, 'Smoke B-B', ?, 50000000, 0, 'Aktif')`,
-			args: []any{bidderB, fmt.Sprintf("smoke-%d@example.org", bidderB)},
+			sql: `INSERT INTO bidder (id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun, role, password_hash)
+			 VALUES (?, 'Smoke B-B', ?, 50000000, 0, 'Aktif', 'bidder', ?)`,
+			args: []any{bidderB, fmt.Sprintf("smoke-%d@example.org", bidderB), string(pwHash)},
+		},
+		{
+			sql: `INSERT INTO bidder (id, nama_bidder, email, saldo_tersedia, saldo_tertahan, status_akun, role, password_hash)
+			 VALUES (?, 'Smoke Operator', ?, 0, 0, 'Aktif', 'operator', ?)`,
+			args: []any{smokeOperator, fmt.Sprintf("smoke-%d@example.org", smokeOperator), string(pwHash)},
 		},
 	}
 	for i, s := range stmts {
@@ -309,6 +322,7 @@ func deleteBlock(db *sql.DB, fatal bool) {
 		{`DELETE FROM seller WHERE id = ?`, []any{smokeSeller}},
 		{`DELETE FROM bidder WHERE id = ?`, []any{bidderA}},
 		{`DELETE FROM bidder WHERE id = ?`, []any{bidderB}},
+		{`DELETE FROM bidder WHERE id = ?`, []any{smokeOperator}},
 	}
 	for i, d := range block {
 		if _, err := db.Exec(d.sql, d.args...); err != nil {
