@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,7 +84,12 @@ func main() {
 
 	// Settlement ticker: sweeps expired Aktif sessions into
 	// transaksi_escrow rows. Stops when ctx is cancelled at shutdown.
-	go runSettleTicker(ctx, auction, time.Duration(cfg.SettleIntervalSecs)*time.Second, log)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runSettleTicker(ctx, auction, time.Duration(cfg.SettleIntervalSecs)*time.Second, log)
+	}()
 
 	go func() {
 		log.Info("http listening", "addr", addr)
@@ -99,15 +105,22 @@ func main() {
 	<-stop
 	log.Info("shutdown signal received")
 
-	if err := srv.Shutdown(context.Background()); err != nil {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("http shutdown error", "err", err)
 	}
 	cancel() // stops the settlement ticker
+	wg.Wait()
 	log.Info("bye")
 }
 
 // runSettleTicker settles expired sessions every tick until ctx ends.
 func runSettleTicker(ctx context.Context, a *service.AuctionService, every time.Duration, log *slog.Logger) {
+	if every <= 0 {
+		log.Warn("settle ticker disabled due to non-positive interval", "every", every)
+		return
+	}
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

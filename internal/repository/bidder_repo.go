@@ -9,7 +9,10 @@ import (
 	"alosaurus-backend-go/internal/domain"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound     = errors.New("not found")
+	ErrHoldMismatch = errors.New("escrow hold mismatch")
+)
 
 // BidderRepo owns raw SQL against the bidder table.
 type BidderRepo struct {
@@ -69,7 +72,7 @@ func (r *BidderRepo) HoldFunds(ctx context.Context, tx *sql.Tx, bidderID int, am
 // ReleaseHold returns amount from held to free balance (used when a
 // bidder gets outbid and the hold moves to the new winner's top-up).
 func (r *BidderRepo) ReleaseHold(ctx context.Context, tx *sql.Tx, bidderID int, amount int64) error {
-	_, err := tx.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`UPDATE bidder
 		    SET saldo_tersedia = saldo_tersedia + ?,
 		        saldo_tertahan = saldo_tertahan - ?
@@ -77,6 +80,13 @@ func (r *BidderRepo) ReleaseHold(ctx context.Context, tx *sql.Tx, bidderID int, 
 		amount, amount, bidderID, amount)
 	if err != nil {
 		return fmt.Errorf("release hold: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("release hold rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("release hold bidder %d amount %d: %w", bidderID, amount, ErrHoldMismatch)
 	}
 	return nil
 }

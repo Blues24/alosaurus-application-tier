@@ -27,6 +27,7 @@ func Open(dsn string) (*DB, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := d.PingContext(ctx); err != nil {
+		_ = d.DB.Close()
 		return nil, fmt.Errorf("db ping: %w", err)
 	}
 	return d, nil

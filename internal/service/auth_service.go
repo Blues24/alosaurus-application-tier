@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"alosaurus-backend-go/internal/domain"
@@ -95,7 +96,7 @@ func (s *AuthService) Issue(bidderID int) (string, error) {
 
 // ParseToken validates a token and returns the bidder ID it carries.
 func (s *AuthService) ParseToken(token string) (int, error) {
-	dot := lastByteIndex(token, '.')
+	dot := strings.LastIndexByte(token, '.')
 	if dot < 0 {
 		return 0, ErrInvalidToken
 	}
@@ -115,7 +116,7 @@ func (s *AuthService) ParseToken(token string) (int, error) {
 	if err := json.Unmarshal(raw, &pl); err != nil {
 		return 0, ErrInvalidToken
 	}
-	if time.Now().After(pl.Exp) {
+	if pl.BidderID <= 0 || time.Now().After(pl.Exp) {
 		return 0, ErrInvalidToken
 	}
 	return pl.BidderID, nil
@@ -125,13 +126,4 @@ func (s *AuthService) sign(raw []byte) []byte {
 	mac := hmac.New(sha256.New, s.secret)
 	mac.Write(raw)
 	return mac.Sum(nil)
-}
-
-func lastByteIndex(s string, b byte) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		if s[i] == b {
-			return i
-		}
-	}
-	return -1
 }

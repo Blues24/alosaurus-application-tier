@@ -124,7 +124,7 @@ func (r *SessionRepo) ActiveSessions(ctx context.Context) ([]domain.SesiLelang, 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []domain.SesiLelang
+	out := []domain.SesiLelang{}
 	for rows.Next() {
 		s := domain.SesiLelang{}
 		var winner sql.NullInt64
@@ -163,7 +163,7 @@ func (r *SessionRepo) DueSessions(ctx context.Context, now time.Time) ([]int, er
 	return ids, rows.Err()
 }
 
-// SellerOfItem returns (itemID, sellerID) for a session within a tx.
+// ItemOfSesi returns the itemID for a session within a tx.
 func (r *SessionRepo) ItemOfSesi(ctx context.Context, tx *sql.Tx, sesiID int) (int, error) {
 	var itemID int
 	err := tx.QueryRowContext(ctx,
@@ -193,23 +193,21 @@ func (r *SessionRepo) SellerOfItem(ctx context.Context, tx *sql.Tx, itemID int) 
 	return sellerID, nil
 }
 
-// LastTransaksiOfSesi returns the most recent settlement row for a
-// session, or nil if none exists (idempotent settle check).
-func (r *SessionRepo) LastTransaksiOfSesi(ctx context.Context, sesiID int) (*domain.TransaksiEscrow, error) {
-	t := &domain.TransaksiEscrow{}
-	err := r.db.QueryRowContext(ctx,
-		`SELECT id, kode_transaksi, id_sesi_lelang, id_bidder, id_metode_pembayaran,
+const lastTransaksiQuery = `SELECT id, kode_transaksi, id_sesi_lelang, id_bidder, id_metode_pembayaran,
 		        id_jenis_pajak, harga_terbentuk, biaya_aplikasi, nominal_pajak,
 		        total_bayar_bidder, dana_bersih_seller, waktu_transaksi,
 		        status_serah_terima, IFNULL(catatan_transaksi, '')
 		   FROM transaksi_escrow
 		  WHERE id_sesi_lelang = ?
-		  ORDER BY id DESC LIMIT 1`, sesiID).
-		Scan(&t.ID, &t.KodeTransaksi, &t.IDSesiLelang, &t.IDBidder,
-			&t.IDMetodePembayaran, &t.IDJenisPajak, &t.HargaTerbentuk,
-			&t.BiayaAplikasi, &t.NominalPajak, &t.TotalBayarBidder,
-			&t.DanaBersihSeller, &t.WaktuTransaksi, &t.StatusSerahTerima,
-			&t.CatatanTransaksi)
+		  ORDER BY id DESC LIMIT 1`
+
+func scanLastTransaksi(row *sql.Row) (*domain.TransaksiEscrow, error) {
+	t := &domain.TransaksiEscrow{}
+	err := row.Scan(&t.ID, &t.KodeTransaksi, &t.IDSesiLelang, &t.IDBidder,
+		&t.IDMetodePembayaran, &t.IDJenisPajak, &t.HargaTerbentuk,
+		&t.BiayaAplikasi, &t.NominalPajak, &t.TotalBayarBidder,
+		&t.DanaBersihSeller, &t.WaktuTransaksi, &t.StatusSerahTerima,
+		&t.CatatanTransaksi)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -217,6 +215,31 @@ func (r *SessionRepo) LastTransaksiOfSesi(ctx context.Context, sesiID int) (*dom
 		return nil, err
 	}
 	return t, nil
+}
+
+// Exists reports whether a session row with id exists.
+func (r *SessionRepo) Exists(ctx context.Context, id int) (bool, error) {
+	var one int
+	err := r.db.QueryRowContext(ctx, `SELECT 1 FROM sesi_lelang WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("exists sesi %d: %w", id, err)
+	}
+	return true, nil
+}
+
+// LastTransaksiOfSesi returns the most recent settlement row for a
+// session, or nil if none exists (idempotent settle check).
+func (r *SessionRepo) LastTransaksiOfSesi(ctx context.Context, sesiID int) (*domain.TransaksiEscrow, error) {
+	return scanLastTransaksi(r.db.QueryRowContext(ctx, lastTransaksiQuery, sesiID))
+}
+
+// LastTransaksiOfSesiTx returns the most recent settlement row for a
+// session within a transaction, or nil if none exists.
+func (r *SessionRepo) LastTransaksiOfSesiTx(ctx context.Context, tx *sql.Tx, sesiID int) (*domain.TransaksiEscrow, error) {
+	return scanLastTransaksi(tx.QueryRowContext(ctx, lastTransaksiQuery, sesiID))
 }
 
 // RecordBid appends one audit row to riwayat_bid.
@@ -240,7 +263,7 @@ func (r *SessionRepo) BidsOfSesi(ctx context.Context, sesiID int) ([]domain.Riwa
 		return nil, err
 	}
 	defer rows.Close()
-	var out []domain.RiwayatBid
+	out := []domain.RiwayatBid{}
 	for rows.Next() {
 		b := domain.RiwayatBid{}
 		if err := rows.Scan(&b.ID, &b.IDSesi, &b.IDBidder, &b.NominalBid, &b.WaktuBid); err != nil {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -26,9 +27,12 @@ func NewHTTPPublisher(wsInternalURL, secret string, timeoutMS int, log *slog.Log
 	if log == nil {
 		log = slog.Default()
 	}
+	if timeoutMS <= 0 {
+		timeoutMS = 2000
+	}
 	return &HTTPPublisher{
 		client:   &http.Client{Timeout: time.Duration(timeoutMS) * time.Millisecond},
-		endpoint: wsInternalURL + "/internal/events",
+		endpoint: strings.TrimRight(wsInternalURL, "/") + "/internal/events",
 		secret:   secret,
 		log:      log,
 		retry:    2,
@@ -51,11 +55,15 @@ func (p *HTTPPublisher) Publish(ctx context.Context, ev EventEnvelope) error {
 			case <-time.After(p.backoff * time.Duration(attempt)):
 			}
 		}
-		lastErr = p.doOnce(ctx, body, ev.Event)
+		var retryable bool
+		retryable, lastErr = p.doOnce(ctx, body, ev.Event)
 		if lastErr == nil {
 			return nil
 		}
-		p.log.Warn("ws publish failed", "event", ev.Event, "attempt", attempt+1, "err", lastErr)
+		p.log.Warn("ws publish failed", "event", ev.Event, "attempt", attempt+1, "retryable", retryable, "err", lastErr)
+		if !retryable {
+			break
+		}
 	}
 	// Non-fatal: the WS gateway will catch up on next reconnect/refresh,
 	// but log clearly so operators notice.
@@ -63,22 +71,23 @@ func (p *HTTPPublisher) Publish(ctx context.Context, ev EventEnvelope) error {
 	return lastErr
 }
 
-func (p *HTTPPublisher) doOnce(ctx context.Context, body []byte, eventName string) error {
+func (p *HTTPPublisher) doOnce(ctx context.Context, body []byte, eventName string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Internal-Secret", p.secret)
 
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return nil
+		return false, nil
 	}
-	return fmt.Errorf("%s: unexpected status %d for %s", p.endpoint, resp.StatusCode, eventName)
+	retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+	return retryable, fmt.Errorf("%s: unexpected status %d for %s", p.endpoint, resp.StatusCode, eventName)
 }

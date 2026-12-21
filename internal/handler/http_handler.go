@@ -75,12 +75,29 @@ func writeError(w http.ResponseWriter, code int, err error) {
 	case errors.Is(err, repository.ErrNotFound):
 		code = http.StatusNotFound
 	}
-	http.Error(w, jsonError(code, msg), code)
+	if code >= 500 {
+		msg = "internal error"
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(apiError{Code: code, Message: msg})
 }
 
-func jsonError(code int, msg string) string {
-	b, _ := json.Marshal(apiError{Code: code, Message: msg})
-	return string(b)
+const maxRequestBodyBytes = 1 << 20
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+			return false
+		}
+		writeError(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+		return false
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -126,8 +143,7 @@ type loginReq struct {
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var req loginReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if req.BidderID <= 0 || req.Email == "" {
@@ -136,7 +152,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := h.auth.Login(r.Context(), req.BidderID, req.Email)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, err)
+		if errors.Is(err, service.ErrIdentityMismatch) {
+			writeError(w, http.StatusUnauthorized, err)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -209,8 +229,7 @@ func (h *Handler) placeBid(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req bidReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, errors.New("invalid JSON body"))
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	res, err := h.auction.PlaceBid(r.Context(), sesiID, bidderID, req.Amount)
@@ -230,11 +249,16 @@ func (h *Handler) auctionBids(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	bids, err := h.sess.BidsOfSesi(r.Context(), id)
-	if errors.Is(err, repository.ErrNotFound) {
-		writeError(w, http.StatusNotFound, err)
+	exists, err := h.sess.Exists(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if !exists {
+		writeError(w, http.StatusNotFound, repository.ErrNotFound)
+		return
+	}
+	bids, err := h.sess.BidsOfSesi(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

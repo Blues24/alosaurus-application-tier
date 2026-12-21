@@ -39,7 +39,10 @@ func Recovery(log *slog.Logger) Middleware {
 			defer func() {
 				if rec := recover(); rec != nil {
 					log.Error("panic recovered", "panic", rec, "path", r.URL.Path)
-					http.Error(w, `{"code":500,"message":"internal error"}`, http.StatusInternalServerError)
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("X-Content-Type-Options", "nosniff")
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte("{\"code\":500,\"message\":\"internal error\"}\n"))
 				}
 			}()
 			next.ServeHTTP(w, r)
@@ -68,6 +71,9 @@ func CORS(allowedOrigins ...string) Middleware {
 					w.Header().Set("Access-Control-Allow-Origin", "*")
 				} else {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
+					if origin != "*" {
+						w.Header().Add("Vary", "Origin")
+					}
 				}
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")

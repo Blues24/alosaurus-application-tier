@@ -1,6 +1,10 @@
 package service
 
-import "alosaurus-backend-go/internal/repository"
+import (
+	"math"
+
+	"alosaurus-backend-go/internal/repository"
+)
 
 // FeeBreakdown is the settlement math for one winner.
 type FeeBreakdown struct {
@@ -18,12 +22,12 @@ type FeeBreakdown struct {
 //	total_bayar    = harga + pajak + biaya_layanan
 //	dana_bersih    = harga - biaya_aplikasi
 func ComputeFees(harga int64, platformFeePct float64, rule *repository.TaxRule) FeeBreakdown {
-	biayaAplikasi := int64(float64(harga) * platformFeePct)
+	biayaAplikasi := int64(math.Round(float64(harga) * platformFeePct))
 	objek := harga
 	if rule.DasarPengenaan == "biaya_aplikasi" {
 		objek = biayaAplikasi
 	}
-	pajak := int64(float64(objek) * rule.PersentaseTarif)
+	pajak := int64(math.Round(float64(objek) * rule.PersentaseTarif))
 	return FeeBreakdown{
 		BiayaAplikasi: biayaAplikasi,
 		NominalPajak:  pajak,

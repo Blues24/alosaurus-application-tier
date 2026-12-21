@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"time"
 
 	"alosaurus-backend-go/internal/config"
@@ -110,7 +111,7 @@ func (a *AuctionService) PlaceBid(ctx context.Context, sesiID, bidderID int, amo
 	err := a.db.WithTransaction(ctx, func(tx *sql.Tx) error {
 		s, err := a.sess.GetSesiForUpdate(ctx, tx, sesiID)
 		if errors.Is(err, repository.ErrNotFound) {
-			return fmt.Errorf("session %d not found", sesiID)
+			return fmt.Errorf("%w: session %d", repository.ErrNotFound, sesiID)
 		}
 		if err != nil {
 			return err
@@ -125,7 +126,13 @@ func (a *AuctionService) PlaceBid(ctx context.Context, sesiID, bidderID int, amo
 				s.WaktuMulai.Format(time.RFC3339), s.WaktuSelesai.Format(time.RFC3339))
 		}
 
-		// Minimum bid must be a strict multiple of kelipatan above current.
+		// Minimum bid increment: amount must be at least harga_saat_ini + kelipatan_bid.
+		if s.KelipatanBid < 0 {
+			return fmt.Errorf("invalid session %d kelipatan_bid: %d", sesiID, s.KelipatanBid)
+		}
+		if s.KelipatanBid > 0 && s.HargaSaatIni > math.MaxInt64-s.KelipatanBid {
+			return fmt.Errorf("%w: minimum bid exceeds maximum integer", ErrBidTooLow)
+		}
 		minBid := s.HargaSaatIni + s.KelipatanBid
 		if amount < minBid {
 			return fmt.Errorf("%w: need >= %d, got %d", ErrBidTooLow, minBid, amount)
@@ -147,7 +154,7 @@ func (a *AuctionService) PlaceBid(ctx context.Context, sesiID, bidderID int, amo
 		// Lock the bidder and check account state.
 		bidder, err := a.bidders.GetForUpdate(ctx, tx, bidderID)
 		if errors.Is(err, repository.ErrNotFound) {
-			return fmt.Errorf("bidder %d not found", bidderID)
+			return fmt.Errorf("%w: bidder %d", repository.ErrNotFound, bidderID)
 		}
 		if err != nil {
 			return err
@@ -236,25 +243,38 @@ func (a *AuctionService) PlaceBid(ctx context.Context, sesiID, bidderID int, amo
 	return &out, nil
 }
 
+func settlementFromExisting(sesiID int, existing *domain.TransaksiEscrow) *SettlementResult {
+	res := &SettlementResult{
+		TransaksiID: int64(existing.ID),
+		SesiID:      sesiID,
+		Transaksi:   *existing,
+		NoWinner:    existing.IDBidder == 0,
+	}
+	if existing.IDBidder > 0 {
+		winner := existing.IDBidder
+		res.WinnerID = &winner
+	}
+	return res
+}
+
 // SettleSession finalises one session: writes the transaksi_escrow row,
 // closes the winner's open hold into the escrow record, and flips the
 // session status. Safe to call repeatedly; already-settled sessions
 // return the existing record.
 func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*SettlementResult, error) {
 	// Idempotence check outside the lock: cheap read.
-	if existing, err := a.sess.LastTransaksiOfSesi(ctx, sesiID); err == nil {
-		if existing != nil {
-			return &SettlementResult{
-				TransaksiID: int64(existing.ID),
-				SesiID:      sesiID,
-				Transaksi:   *existing,
-				NoWinner:    existing.IDBidder == 0,
-			}, nil
-		}
+	existing, err := a.sess.LastTransaksiOfSesi(ctx, sesiID)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return settlementFromExisting(sesiID, existing), nil
 	}
 
 	res := &SettlementResult{SesiID: sesiID}
-	err := a.db.WithTransaction(ctx, func(tx *sql.Tx) error {
+	endedNoWinner := false
+	reusedExisting := false
+	err = a.db.WithTransaction(ctx, func(tx *sql.Tx) error {
 		s, err := a.sess.GetSesiForUpdate(ctx, tx, sesiID)
 		if errors.Is(err, repository.ErrNotFound) {
 			return fmt.Errorf("%w: session %d", repository.ErrNotFound, sesiID)
@@ -262,7 +282,19 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 		if err != nil {
 			return err
 		}
-		if s.StatusSesi == "Selesai" || s.StatusSesi == "Dibatalkan" {
+		if s.StatusSesi == "Selesai" {
+			existing, err := a.sess.LastTransaksiOfSesiTx(ctx, tx, sesiID)
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				*res = *settlementFromExisting(sesiID, existing)
+				reusedExisting = true
+				return nil
+			}
+			return ErrSessionFinalised
+		}
+		if s.StatusSesi == "Dibatalkan" {
 			return ErrSessionFinalised
 		}
 
@@ -274,7 +306,7 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 				return err
 			}
 			res.NoWinner = true
-			a.publishAuctionEnded(ctx, s.ID, nil, "dibatalkan-no-winner")
+			endedNoWinner = true
 			return nil
 		}
 
@@ -285,7 +317,8 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 			return err
 		}
 
-		rule, err := a.loadTaxRuleTx(ctx, tx)
+		// Reference tables rarely change so load outside the row-locked money tables.
+		rule, err := a.escrow.LoadTaxRule(ctx, a.cfg.DefaultTaxID, a.cfg.DefaultMetodeID)
 		if err != nil {
 			return err
 		}
@@ -314,10 +347,11 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 				return fmt.Errorf("winner %d holds less than the final price; ledger inconsistent", winnerID)
 			}
 		}
-		// Collect tax + service fee from free balance. If the bidder
-		// cannot pay the add-on, the transaction is created in
-		// "Menunggu Serah Terima Aset" state with a note; money
-		// stays held until the add-on clears.
+		// Collect tax + service fee from free balance. Note that
+		// saldo_tertahan for harga_terbentuk has already been closed
+		// above; if the bidder cannot pay the add-on from
+		// saldo_tersedia, the transaction is created in
+		// "Menunggu Serah Terima Aset" state with a pending note.
 		addon := pajak + rule.BiayaLayanan
 		pendingNote := ""
 		if addon > 0 {
@@ -341,8 +375,16 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 			catatan = pendingNote
 		}
 
+		// transaksi_escrow has a plain INT PK (explicit ids from the
+		// seeder, no AUTO_INCREMENT): allocate the next id inside this
+		// same transaction before constructing the row.
+		trxID, err := a.escrow.NextTransaksiID(ctx, tx)
+		if err != nil {
+			return err
+		}
 		trx := domain.TransaksiEscrow{
-			KodeTransaksi:      fmt.Sprintf("ALO-TRX-%s-%d", now.Format("20060102150405"), winnerID),
+			ID:                 trxID,
+			KodeTransaksi:      fmt.Sprintf("ALO-TRX-%s-%d", now.Format("20060102150405"), trxID),
 			IDSesiLelang:       sesiID,
 			IDBidder:           winnerID,
 			IDMetodePembayaran: a.cfg.DefaultMetodeID,
@@ -356,14 +398,6 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 			StatusSerahTerima:  status,
 			CatatanTransaksi:   catatan,
 		}
-		// transaksi_escrow has a plain INT PK (explicit ids from the
-		// seeder, no AUTO_INCREMENT): allocate the next id inside this
-		// same transaction before the insert.
-		trxID, err := a.escrow.NextTransaksiID(ctx, tx)
-		if err != nil {
-			return err
-		}
-		trx.ID = trxID
 		if _, err := a.escrow.InsertTransaksi(ctx, tx, trx); err != nil {
 			return err
 		}
@@ -382,18 +416,12 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 		return nil, err
 	}
 
-	if !res.NoWinner {
+	if endedNoWinner {
+		a.publishAuctionEnded(ctx, sesiID, nil, "dibatalkan-no-winner")
+	} else if !res.NoWinner && !reusedExisting {
 		a.publishAuctionSettled(ctx, res)
 	}
 	return res, nil
-}
-
-// loadTaxRuleTx resolves the settlement tax/payment rule. It is a
-// plain read; reference tables rarely change so no lock needed.
-func (a *AuctionService) loadTaxRuleTx(ctx context.Context, tx *sql.Tx) (*repository.TaxRule, error) {
-	// Use the shared DB handle for reference data (not the tx),
-	// keeping row locks scoped to the money tables.
-	return a.escrow.LoadTaxRule(ctx, a.cfg.DefaultTaxID, a.cfg.DefaultMetodeID)
 }
 
 // SettleDue runs one settlement-tick: finalises every Aktif session
@@ -405,6 +433,9 @@ func (a *AuctionService) SettleDue(ctx context.Context) (int, error) {
 	}
 	settled := 0
 	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return settled, err
+		}
 		if _, err := a.SettleSession(ctx, id); err != nil {
 			// One failure must not stall the rest; log and continue.
 			a.log.Error("settle session failed", "sesi", id, "err", err)
