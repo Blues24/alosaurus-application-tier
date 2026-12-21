@@ -76,25 +76,16 @@ func (a *AuctionService) TransaksiByID(ctx context.Context, id int) (*domain.Tra
 	return a.escrow.GetTransaksi(ctx, id)
 }
 
-// lastHoldOf returns a bidder's open hold amount for one active
-// session: their newest riwayat_bid row (bids are strictly
-// increasing, so the newest is also the largest). Sessions that are
-// already settled keep their rows, but settlement is the only place
-// that transitions them, so an active session implies open holds.
-func (a *AuctionService) lastHoldOf(ctx context.Context, tx *sql.Tx, sesiID, bidderID int) (int64, error) {
-	var amt int64
-	err := tx.QueryRowContext(ctx,
-		`SELECT nominal_bid FROM riwayat_bid
-		  WHERE id_sesi_lelang = ? AND id_bidder = ?
-			ORDER BY id DESC LIMIT 1`, sesiID, bidderID).Scan(&amt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	return amt, nil
-}
+// Open-hold invariant (the single source of truth for escrow bookkeeping):
+//
+//   - Only the session's incumbent winner (id_pemenang_sementara) has an
+//     open hold; every outbid winner's hold is released in full the
+//     moment they lose the top position.
+//   - The incumbent's open hold always equals harga_saat_ini, because
+//     each bid tops the holder up to the new price.
+//
+// riwayat_bid is a pure audit log, NOT hold state: its rows survive
+// releases, so it must never be used to compute open holds.
 
 // PlaceBid atomically records a bid on a live session.
 //
@@ -103,8 +94,9 @@ func (a *AuctionService) lastHoldOf(ctx context.Context, tx *sql.Tx, sesiID, bid
 //   - session is Aktif and within [mulai, selesai]
 //   - bidder is not the lot's seller
 //   - bidder account is Aktif
-//   - escrow hold moves atomically: new winner's open hold grows,
-//     outbid winner's open hold is released, free balance guards
+//   - escrow holds follow the open-hold invariant: only the incumbent
+//     winner holds funds, outbid winners are released, the new winner
+//     tops up their hold to the bid price, free balance guards
 //     against overdraft.
 //
 // Anti-snipe: a bid landing inside the final AntiSnipeSeconds of the
@@ -164,25 +156,23 @@ func (a *AuctionService) PlaceBid(ctx context.Context, sesiID, bidderID int, amo
 			return fmt.Errorf("%w: %s", ErrAccountRestricted, bidder.StatusAkun)
 		}
 
-		// Move the open hold: new winner tops up, outbid winner releases.
+		// Move the open holds (see the open-hold invariant above):
+		// the outbid incumbent's full hold returns to free balance,
+		// the new incumbent tops up (or opens) their hold.
 		prevWinner := 0
 		if s.IDPemenangSementara != nil {
 			prevWinner = *s.IDPemenangSementara
 		}
 		if prevWinner != 0 && prevWinner != bidderID {
-			oldHold, err := a.lastHoldOf(ctx, tx, sesiID, prevWinner)
-			if err != nil {
+			if err := a.bidders.ReleaseHold(ctx, tx, prevWinner, s.HargaSaatIni); err != nil {
 				return err
 			}
-			if oldHold > 0 {
-				if err := a.bidders.ReleaseHold(ctx, tx, prevWinner, oldHold); err != nil {
-					return err
-				}
-			}
 		}
-		myHold, err := a.lastHoldOf(ctx, tx, sesiID, bidderID)
-		if err != nil {
-			return err
+		// Open hold of the bidding bidder: an incumbent already holds
+		// the current price; a new or returning bidder holds zero.
+		var myHold int64
+		if prevWinner == bidderID {
+			myHold = s.HargaSaatIni
 		}
 		if delta := amount - myHold; delta > 0 {
 			n, err := a.bidders.HoldFunds(ctx, tx, bidderID, delta)
@@ -308,18 +298,20 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 		biayaAplikasi, pajak := f.BiayaAplikasi, f.NominalPajak
 		totalBayar, danaBersih := f.TotalBayar, f.DanaBersih
 
-		// Close the winner's open hold into the escrow ledger.
-		openHold, err := a.lastHoldOf(ctx, tx, sesiID, winnerID)
-		if err != nil {
-			return err
-		}
-		if openHold > 0 {
-			// Move held funds to "settled": reduce saldo_tertahan,
-			// do NOT return to free balance (money is in escrow now).
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE bidder SET saldo_tertahan = saldo_tertahan - ? WHERE id = ?`,
-				openHold, winnerID); err != nil {
+		// Close the winner's open hold into the escrow ledger: the
+		// incumbent's hold equals the final price, so move exactly
+		// that out of saldo_tertahan (money is in escrow, not free).
+		if s.HargaSaatIni > 0 {
+			n, err := tx.ExecContext(ctx,
+				`UPDATE bidder
+				    SET saldo_tertahan = saldo_tertahan - ?
+				  WHERE id = ? AND saldo_tertahan >= ?`,
+				s.HargaSaatIni, winnerID, s.HargaSaatIni)
+			if err != nil {
 				return err
+			}
+			if cnt, _ := n.RowsAffected(); cnt == 0 {
+				return fmt.Errorf("winner %d holds less than the final price; ledger inconsistent", winnerID)
 			}
 		}
 		// Collect tax + service fee from free balance. If the bidder
@@ -364,8 +356,15 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 			StatusSerahTerima:  status,
 			CatatanTransaksi:   catatan,
 		}
-		id, err := a.escrow.InsertTransaksi(ctx, tx, trx)
+		// transaksi_escrow has a plain INT PK (explicit ids from the
+		// seeder, no AUTO_INCREMENT): allocate the next id inside this
+		// same transaction before the insert.
+		trxID, err := a.escrow.NextTransaksiID(ctx, tx)
 		if err != nil {
+			return err
+		}
+		trx.ID = trxID
+		if _, err := a.escrow.InsertTransaksi(ctx, tx, trx); err != nil {
 			return err
 		}
 
@@ -374,10 +373,9 @@ func (a *AuctionService) SettleSession(ctx context.Context, sesiID int) (*Settle
 			return err
 		}
 
-		res.TransaksiID = id
+		res.TransaksiID = int64(trxID)
 		res.WinnerID = &winnerID
 		res.Transaksi = trx
-		res.Transaksi.ID = int(id)
 		return nil
 	})
 	if err != nil {

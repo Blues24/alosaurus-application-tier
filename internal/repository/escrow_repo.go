@@ -19,7 +19,9 @@ type EscrowRepo struct {
 func NewEscrowRepo(db *sql.DB) *EscrowRepo { return &EscrowRepo{db: db} }
 
 // TaxRule is the resolved tax + payment-method parameters used to compute
-// settlement figures.
+// settlement figures. PersentaseTarif is normalised to a fraction on load:
+// the DB column stores a percentage (12.00 = 12%), but the math works in
+// fractions (0.12).
 type TaxRule struct {
 	PersentaseTarif float64
 	DasarPengenaan  string
@@ -46,28 +48,45 @@ func (r *EscrowRepo) LoadTaxRule(ctx context.Context, taxID, metodeID int) (*Tax
 		}
 		return nil, fmt.Errorf("tax rule %d/%d: %w", taxID, metodeID, err)
 	}
+	t.PersentaseTarif /= 100.0 // DB stores a percentage, math uses a fraction
 	return t, nil
 }
 
 // InsertTransaksi writes one settlement record (transaction only).
-func (r *EscrowRepo) InsertTransaksi(ctx context.Context, tx *sql.Tx, t domain.TransaksiEscrow) (int64, error) {
+// The caller must have allocated t.ID via NextTransaksiID: the
+// transaksi_escrow table uses a plain INT primary key (explicit ids
+// from the seeder), not AUTO_INCREMENT.
+func (r *EscrowRepo) InsertTransaksi(ctx context.Context, tx *sql.Tx, t domain.TransaksiEscrow) (int, error) {
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO transaksi_escrow (
-		    kode_transaksi, id_sesi_lelang, id_bidder, id_metode_pembayaran,
+		    id, kode_transaksi, id_sesi_lelang, id_bidder, id_metode_pembayaran,
 		    id_jenis_pajak, harga_terbentuk, biaya_aplikasi, nominal_pajak,
 		    total_bayar_bidder, dana_bersih_seller, waktu_transaksi,
 		    status_serah_terima, catatan_transaksi
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.KodeTransaksi, t.IDSesiLelang, t.IDBidder, t.IDMetodePembayaran,
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.KodeTransaksi, t.IDSesiLelang, t.IDBidder, t.IDMetodePembayaran,
 		t.IDJenisPajak, t.HargaTerbentuk, t.BiayaAplikasi, t.NominalPajak,
 		t.TotalBayarBidder, t.DanaBersihSeller, t.WaktuTransaksi,
 		t.StatusSerahTerima, t.CatatanTransaksi)
 	if err != nil {
 		return 0, fmt.Errorf("insert transaksi_escrow: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
+	if _, err := res.RowsAffected(); err != nil {
 		return 0, err
+	}
+	return t.ID, nil
+}
+
+// NextTransaksiID allocates the next transaksi_escrow.id within a
+// transaction. The schema table has a plain INT PK (the seeder inserts
+// explicit ids), so there is no AUTO_INCREMENT: MAX+1 is serialised
+// by the FOR UPDATE lock on the PK supremum.
+func (r *EscrowRepo) NextTransaksiID(ctx context.Context, tx *sql.Tx) (int, error) {
+	var id int
+	err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(id), 0) + 1 FROM transaksi_escrow FOR UPDATE`).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("next transaksi id: %w", err)
 	}
 	return id, nil
 }
