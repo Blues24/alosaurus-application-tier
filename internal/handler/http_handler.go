@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"alosaurus-backend-go/internal/publisher"
 	"alosaurus-backend-go/internal/repository"
 	"alosaurus-backend-go/internal/service"
 )
@@ -16,11 +17,20 @@ type Handler struct {
 	sess    *repository.SessionRepo
 	bids    *repository.BidderRepo
 	auth    *service.AuthService
+	master  *repository.MasterRepo
+	pub     publisher.EventPublisher
 }
 
 func NewHandler(auction *service.AuctionService, s *repository.SessionRepo,
 	b *repository.BidderRepo, auth *service.AuthService) *Handler {
 	return &Handler{auction: auction, sess: s, bids: b, auth: auth}
+}
+
+// WithModul12 wires Modul 1 & Modul 2 handlers alongside /api/v1.
+func (h *Handler) WithModul12(m *repository.MasterRepo, pub publisher.EventPublisher) *Handler {
+	h.master = m
+	h.pub = pub
+	return h
 }
 
 // Mux wires every route. Go 1.22 routing: literal segments and one
@@ -46,6 +56,9 @@ func (h *Handler) Mux() *http.ServeMux {
 	// Escrow (auth; operator surface on the desktop client).
 	mux.HandleFunc("POST /api/v1/auctions/{id}/settle", h.settle)
 	mux.HandleFunc("GET /api/v1/escrow/{id}", h.getTransaksi)
+
+	// Modul 1 & 2 (Referensi, Seller, Item, Kurasi Lot).
+	h.registerModul12Routes(mux)
 	return mux
 }
 

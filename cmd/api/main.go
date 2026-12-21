@@ -59,6 +59,7 @@ func main() {
 	bidderRepo := repository.NewBidderRepo(db.DB)
 	sessionRepo := repository.NewSessionRepo(db.DB)
 	escrowRepo := repository.NewEscrowRepo(db.DB)
+	masterRepo := repository.NewMasterRepo(db)
 	pub := publisher.NewHTTPPublisher(cfg.WSInternalURL, cfg.InternalSecret, cfg.WebhookTimeoutMS, log)
 	auth := service.NewAuthService(bidderRepo, cfg.InternalSecret, tokenTTL, log)
 	auction := service.NewAuctionService(db, bidderRepo, sessionRepo, escrowRepo, pub, cfg, log)
@@ -68,7 +69,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	h := handler.NewHandler(auction, sessionRepo, bidderRepo, auth)
+	h := handler.NewHandler(auction, sessionRepo, bidderRepo, auth).WithModul12(masterRepo, pub)
 	root := handler.Apply(h.Mux(),
 		handler.Logging(log),
 		handler.Recovery(log),
