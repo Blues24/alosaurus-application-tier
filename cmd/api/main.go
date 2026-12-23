@@ -61,6 +61,7 @@ func main() {
 	escrowRepo := repository.NewEscrowRepo(db.DB)
 	masterDAO := repository.NewMasterRepo(db)
 	portalDAO := repository.NewUserPortalRepo(db)
+	modul56Repo := repository.NewModul56Repo(db.DB)
 	pub := publisher.NewHTTPPublisher(cfg.WSInternalURL, cfg.InternalSecret, cfg.WebhookTimeoutMS, log)
 	auth := service.NewAuthService(bidderRepo, cfg.InternalSecret, tokenTTL, log)
 	auction := service.NewAuctionService(db, bidderRepo, sessionRepo, escrowRepo, pub, cfg, log)
@@ -75,10 +76,15 @@ func main() {
 		log.Error("schema ensure failed", "err", err)
 		os.Exit(1)
 	}
+	if err := modul56Repo.EnsureSchema(ctx); err != nil {
+		log.Error("modul56 schema ensure failed", "err", err)
+		os.Exit(1)
+	}
 
 	h := handler.NewHandler(auction, sessionRepo, bidderRepo, auth).
 		WithModul12(masterSvc).
-		WithUserPortal(portalSvc)
+		WithUserPortal(portalSvc).
+		WithModul56(modul56Repo, pub)
 	root := handler.Apply(h.Mux(),
 		handler.Logging(log),
 		handler.Recovery(log),

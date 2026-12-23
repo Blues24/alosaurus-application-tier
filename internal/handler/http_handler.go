@@ -6,18 +6,21 @@ import (
 	"net/http"
 	"strconv"
 
+	"alosaurus-backend-go/internal/publisher"
 	"alosaurus-backend-go/internal/repository"
 	"alosaurus-backend-go/internal/service"
 )
 
 // Handler exposes the REST surface consumed by the Java desktop client.
 type Handler struct {
-	auction   *service.AuctionService
-	sess      *repository.SessionRepo
-	bids      *repository.BidderRepo
-	auth      *service.AuthService
-	masterSvc *service.MasterService
-	portalSvc *service.UserPortalService
+	auction     *service.AuctionService
+	sess        *repository.SessionRepo
+	bids        *repository.BidderRepo
+	auth        *service.AuthService
+	masterSvc   *service.MasterService
+	portalSvc   *service.UserPortalService
+	modul56Repo *repository.Modul56Repo
+	pub         publisher.EventPublisher
 }
 
 func NewHandler(auction *service.AuctionService, s *repository.SessionRepo,
@@ -34,6 +37,13 @@ func (h *Handler) WithModul12(svc *service.MasterService) *Handler {
 // WithUserPortal wires the desktop User / Bidder Portal Service (/user/*).
 func (h *Handler) WithUserPortal(svc *service.UserPortalService) *Handler {
 	h.portalSvc = svc
+	return h
+}
+
+// WithModul56 wires Modul 5 & Modul 6 REST endpoints and realtime publisher.
+func (h *Handler) WithModul56(repo *repository.Modul56Repo, pub publisher.EventPublisher) *Handler {
+	h.modul56Repo = repo
+	h.pub = pub
 	return h
 }
 
@@ -61,9 +71,10 @@ func (h *Handler) Mux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/auctions/{id}/settle", h.settle)
 	mux.HandleFunc("GET /api/v1/escrow/{id}", h.getTransaksi)
 
-	// Modul 1 & 2 (Referensi, Seller, Item, Kurasi Lot) & User Portal.
+	// Modul 1 & 2 (Referensi, Seller, Item, Kurasi Lot), User Portal, & Modul 5-6.
 	h.registerModul12Routes(mux)
 	h.registerUserPortalRoutes(mux)
+	h.registerModul56Routes(mux)
 	return mux
 }
 
