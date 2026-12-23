@@ -1,15 +1,12 @@
 package handler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
-	"alosaurus-backend-go/internal/publisher"
 	"alosaurus-backend-go/internal/repository"
 )
 
@@ -38,22 +35,6 @@ func handleRepoErr(w http.ResponseWriter, err error) {
 	default:
 		writeEnvelope(w, http.StatusInternalServerError, false, err.Error(), nil)
 	}
-}
-
-func (h *Handler) notifyWS(event string, data any) {
-	if h.pub == nil {
-		return
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = h.pub.Publish(ctx, publisher.EventEnvelope{
-			Version: 1,
-			Event:   event,
-			Source:  "alosaurus-backend-go",
-			Data:    data,
-		})
-	}()
 }
 
 func queryInt(r *http.Request, key string, def int) int {
@@ -100,7 +81,7 @@ func decodeMap(r *http.Request) (map[string]any, error) {
 
 func (h *Handler) listRef(slug string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rows, err := h.master.ListRef(r.Context(), slug)
+		rows, err := h.masterSvc.ListRef(r.Context(), slug)
 		if err != nil {
 			handleRepoErr(w, err)
 			return
@@ -118,12 +99,11 @@ func (h *Handler) createRef(slug string) http.HandlerFunc {
 			return
 		}
 		name, _ := body[spec.NameJSONKey].(string)
-		row, err := h.master.CreateRef(r.Context(), slug, name)
+		row, err := h.masterSvc.CreateRef(r.Context(), slug, name)
 		if err != nil {
 			handleRepoErr(w, err)
 			return
 		}
-		h.notifyWS("referensi_updated", map[string]any{"type": slug, "action": "create", "data": row})
 		writeEnvelope(w, http.StatusCreated, true, spec.Label+" berhasil ditambahkan", row)
 	}
 }
@@ -142,12 +122,11 @@ func (h *Handler) updateRef(slug string) http.HandlerFunc {
 			return
 		}
 		name, _ := body[spec.NameJSONKey].(string)
-		row, err := h.master.UpdateRef(r.Context(), slug, id, name)
+		row, err := h.masterSvc.UpdateRef(r.Context(), slug, id, name)
 		if err != nil {
 			handleRepoErr(w, err)
 			return
 		}
-		h.notifyWS("referensi_updated", map[string]any{"type": slug, "action": "update", "data": row})
 		writeEnvelope(w, http.StatusOK, true, spec.Label+" berhasil diperbarui", row)
 	}
 }
@@ -160,11 +139,10 @@ func (h *Handler) deleteRef(slug string) http.HandlerFunc {
 			writeEnvelope(w, http.StatusBadRequest, false, "invalid id", nil)
 			return
 		}
-		if err := h.master.DeleteRef(r.Context(), slug, id); err != nil {
+		if err := h.masterSvc.DeleteRef(r.Context(), slug, id); err != nil {
 			handleRepoErr(w, err)
 			return
 		}
-		h.notifyWS("referensi_updated", map[string]any{"type": slug, "action": "delete", "id": id})
 		writeEnvelope(w, http.StatusOK, true, spec.Label+" berhasil dihapus", nil)
 	}
 }
@@ -173,7 +151,7 @@ func (h *Handler) deleteRef(slug string) http.HandlerFunc {
 
 func (h *Handler) listSeller(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("all") == "true" {
-		rows, err := h.master.LookupSellers(r.Context())
+		rows, err := h.masterSvc.LookupSellers(r.Context())
 		if err != nil {
 			handleRepoErr(w, err)
 			return
@@ -181,7 +159,7 @@ func (h *Handler) listSeller(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusOK, true, "OK", rows)
 		return
 	}
-	res, err := h.master.ListSellers(
+	res, err := h.masterSvc.ListSellers(
 		r.Context(),
 		r.URL.Query().Get("search"),
 		r.URL.Query().Get("status_verifikasi"),
@@ -201,12 +179,11 @@ func (h *Handler) createSeller(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid json", nil)
 		return
 	}
-	row, err := h.master.CreateSeller(r.Context(), in)
+	row, err := h.masterSvc.CreateSeller(r.Context(), in)
 	if err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("seller_updated", map[string]any{"action": "create", "data": row})
 	writeEnvelope(w, http.StatusCreated, true, "Seller berhasil ditambahkan", row)
 }
 
@@ -221,12 +198,11 @@ func (h *Handler) updateSeller(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid json", nil)
 		return
 	}
-	row, err := h.master.UpdateSeller(r.Context(), id, in)
+	row, err := h.masterSvc.UpdateSeller(r.Context(), id, in)
 	if err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("seller_updated", map[string]any{"action": "update", "data": row})
 	writeEnvelope(w, http.StatusOK, true, "Seller berhasil diperbarui", row)
 }
 
@@ -236,11 +212,10 @@ func (h *Handler) deleteSeller(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid id", nil)
 		return
 	}
-	if err := h.master.DeleteSeller(r.Context(), id); err != nil {
+	if err := h.masterSvc.DeleteSeller(r.Context(), id); err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("seller_updated", map[string]any{"action": "delete", "id_seller": id})
 	writeEnvelope(w, http.StatusOK, true, "Seller berhasil dihapus", nil)
 }
 
@@ -248,7 +223,7 @@ func (h *Handler) deleteSeller(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) listItem(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("all") == "true" {
-		rows, err := h.master.LookupItems(r.Context())
+		rows, err := h.masterSvc.LookupItems(r.Context())
 		if err != nil {
 			handleRepoErr(w, err)
 			return
@@ -256,7 +231,7 @@ func (h *Handler) listItem(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusOK, true, "OK", rows)
 		return
 	}
-	res, err := h.master.ListItems(r.Context(), repository.ItemFilter{
+	res, err := h.masterSvc.ListItems(r.Context(), repository.ItemFilter{
 		Search:     r.URL.Query().Get("search"),
 		IDKategori: queryIntPtr(r, "id_kategori"),
 		IDPlatform: queryIntPtr(r, "id_platform"),
@@ -278,12 +253,11 @@ func (h *Handler) createItem(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid json", nil)
 		return
 	}
-	row, err := h.master.CreateItem(r.Context(), in)
+	row, err := h.masterSvc.CreateItem(r.Context(), in)
 	if err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("item_updated", map[string]any{"action": "create", "data": row})
 	writeEnvelope(w, http.StatusCreated, true, "Item berhasil ditambahkan", row)
 }
 
@@ -298,12 +272,11 @@ func (h *Handler) updateItem(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid json", nil)
 		return
 	}
-	row, err := h.master.UpdateItem(r.Context(), id, in)
+	row, err := h.masterSvc.UpdateItem(r.Context(), id, in)
 	if err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("item_updated", map[string]any{"action": "update", "data": row})
 	writeEnvelope(w, http.StatusOK, true, "Item berhasil diperbarui", row)
 }
 
@@ -313,18 +286,17 @@ func (h *Handler) deleteItem(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid id", nil)
 		return
 	}
-	if err := h.master.DeleteItem(r.Context(), id); err != nil {
+	if err := h.masterSvc.DeleteItem(r.Context(), id); err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("item_updated", map[string]any{"action": "delete", "id_item": id})
 	writeEnvelope(w, http.StatusOK, true, "Item berhasil dihapus", nil)
 }
 
 // --- Kurasi Lot CRUD (/kurasi) ---
 
 func (h *Handler) listKurasi(w http.ResponseWriter, r *http.Request) {
-	res, err := h.master.ListKurasi(r.Context(), repository.KurasiFilter{
+	res, err := h.masterSvc.ListKurasi(r.Context(), repository.KurasiFilter{
 		Search:       r.URL.Query().Get("search"),
 		IDJalur:      queryIntPtr(r, "id_jalur_penjualan"),
 		StatusKurasi: r.URL.Query().Get("status_kurasi"),
@@ -345,12 +317,11 @@ func (h *Handler) createKurasi(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid json", nil)
 		return
 	}
-	row, err := h.master.CreateKurasi(r.Context(), in)
+	row, err := h.masterSvc.CreateKurasi(r.Context(), in)
 	if err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("lot_status_changed", map[string]any{"action": "create", "data": row})
 	writeEnvelope(w, http.StatusCreated, true, "Kurasi lot berhasil ditambahkan", row)
 }
 
@@ -365,12 +336,11 @@ func (h *Handler) updateKurasi(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid json", nil)
 		return
 	}
-	row, err := h.master.UpdateKurasi(r.Context(), id, in)
+	row, err := h.masterSvc.UpdateKurasi(r.Context(), id, in)
 	if err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("lot_status_changed", map[string]any{"action": "update", "data": row})
 	writeEnvelope(w, http.StatusOK, true, "Kurasi lot berhasil diperbarui", row)
 }
 
@@ -380,16 +350,15 @@ func (h *Handler) deleteKurasi(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, false, "invalid id", nil)
 		return
 	}
-	if err := h.master.DeleteKurasi(r.Context(), id); err != nil {
+	if err := h.masterSvc.DeleteKurasi(r.Context(), id); err != nil {
 		handleRepoErr(w, err)
 		return
 	}
-	h.notifyWS("lot_status_changed", map[string]any{"action": "delete", "id_kurasi_lot": id})
 	writeEnvelope(w, http.StatusOK, true, "Kurasi lot berhasil dihapus", nil)
 }
 
 func (h *Handler) registerModul12Routes(mux *http.ServeMux) {
-	if h.master == nil {
+	if h.masterSvc == nil {
 		return
 	}
 	for _, slug := range []string{"kategori", "platform", "rarity", "jalur"} {

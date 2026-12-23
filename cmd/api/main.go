@@ -59,17 +59,26 @@ func main() {
 	bidderRepo := repository.NewBidderRepo(db.DB)
 	sessionRepo := repository.NewSessionRepo(db.DB)
 	escrowRepo := repository.NewEscrowRepo(db.DB)
-	masterRepo := repository.NewMasterRepo(db)
+	masterDAO := repository.NewMasterRepo(db)
+	portalDAO := repository.NewUserPortalRepo(db)
 	pub := publisher.NewHTTPPublisher(cfg.WSInternalURL, cfg.InternalSecret, cfg.WebhookTimeoutMS, log)
 	auth := service.NewAuthService(bidderRepo, cfg.InternalSecret, tokenTTL, log)
 	auction := service.NewAuctionService(db, bidderRepo, sessionRepo, escrowRepo, pub, cfg, log)
+	masterSvc := service.NewMasterService(masterDAO, pub, log)
+	portalSvc := service.NewUserPortalService(portalDAO, pub, log)
 
+	if err := portalSvc.EnsureSchema(ctx); err != nil {
+		log.Error("portal schema ensure failed", "err", err)
+		os.Exit(1)
+	}
 	if err := auction.EnsureSchema(ctx); err != nil {
 		log.Error("schema ensure failed", "err", err)
 		os.Exit(1)
 	}
 
-	h := handler.NewHandler(auction, sessionRepo, bidderRepo, auth).WithModul12(masterRepo, pub)
+	h := handler.NewHandler(auction, sessionRepo, bidderRepo, auth).
+		WithModul12(masterSvc).
+		WithUserPortal(portalSvc)
 	root := handler.Apply(h.Mux(),
 		handler.Logging(log),
 		handler.Recovery(log),
